@@ -1,0 +1,15 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 3 - HINDI OUTPUT CASE)
+Patient Name: Ramesh Verma (Fictional)
+Age/Sex: 62 / Male
+Diagnosis: Uncomplicated Essential Hypertension
+Procedures: Routine ECG monitoring
+Known Allergies: None
+
+Discharge Medications:
+1. Tab Amlodipine 5 mg OD after food for 30 days
+2. Tab Telmisartan 40 mg 1-0-0 PC for 30 days
+
+Warning Signs:
+- Severe headache, chest pain, or blurred vision.
+
+Follow-Up: 10-01-2027 in Cardiology OPD

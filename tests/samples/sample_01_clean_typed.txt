@@ -1,0 +1,15 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 1 - CLEAN TYPED)
+Patient Name: Aarav Sharma (Fictional)
+Age/Sex: 45 / Male
+Diagnosis: Acute Community-Acquired Pneumonia
+Procedures: None
+Known Allergies: No known drug allergies
+
+Discharge Medications:
+1. Tab Azithromycin 500 mg once daily after food for 5 days
+2. Tab Paracetamol 500 mg when needed for fever
+
+Warning Signs:
+- Return immediately if fever persists beyond 3 days or breathing difficulty worsens.
+
+Follow-Up: 20-12-2026 in Medicine OPD

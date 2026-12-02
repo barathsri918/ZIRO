@@ -1,0 +1,15 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 5 - MISSING DOSE FAIL-SAFE)
+Patient Name: Vikram Patel (Fictional)
+Age/Sex: 50 / Male
+Diagnosis: Acute Gastritis
+Procedures: Upper GI Endoscopy
+Known Allergies: None
+
+Discharge Medications:
+1. Tab Omeprazole BD before food for 14 days
+2. Syrup Sucralfate 10 ml TDS AC for 14 days
+
+Warning Signs:
+- Black stools or persistent vomiting.
+
+Follow-Up: 28-12-2026 in Gastroenterology OPD

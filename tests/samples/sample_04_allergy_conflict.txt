@@ -1,0 +1,15 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 4 - ALLERGY CONFLICT)
+Patient Name: Priya Kulkarni (Fictional)
+Age/Sex: 34 / Female
+Diagnosis: Acute Bacterial Sinusitis
+Procedures: None
+Known Allergies: Penicillin
+
+Discharge Medications:
+1. Tab Amoxicillin 500 mg TDS after food for 7 days
+2. Nasal Spray Xylometazoline 2 drops BD for 5 days
+
+Warning Signs:
+- Facial swelling, rash, or difficulty breathing.
+
+Follow-Up: 22-12-2026 in ENT OPD

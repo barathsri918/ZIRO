@@ -1,0 +1,15 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 7 - CONFLICTING TIMING)
+Patient Name: Sunita Rao (Fictional)
+Age/Sex: 55 / Female
+Diagnosis: Type 2 Diabetes Mellitus
+Procedures: None
+Known Allergies: None
+
+Discharge Medications:
+1. Tab Metformin 500 mg BD AC for 30 days
+2. Tab Metformin 500 mg OD PC for 30 days
+
+Warning Signs:
+- Persistent nausea or low blood sugar symptoms.
+
+Follow-Up: None

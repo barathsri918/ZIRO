@@ -1,0 +1,17 @@
+DISCHARGE SUMMARY (SYNTHETIC TEST CASE 2 - HEAVY ABBREVIATIONS)
+Patient Name: Meera Nair (Fictional)
+Age/Sex: 58 / Female
+Diagnosis: Type 2 Diabetes Mellitus with Dyslipidemia and Insomnia
+Procedures: None
+Known Allergies: None
+
+Discharge Medications:
+1. Tab Metformin 500 mg 1-0-1 PC for 30 days
+2. Tab Pantoprazole 40 mg OD AC for 14 days
+3. Tab Atorvastatin 10 mg HS for 30 days
+4. Tab Paracetamol 650 mg BD PC for 3 days
+
+Warning Signs:
+- Dizziness, sweating, or severe stomach pain.
+
+Follow-Up: 05-01-2027 in Endocrinology OPD
