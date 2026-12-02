@@ -102,6 +102,33 @@ python -m pytest -v
 2. **Streamlit Cloud:** Select `app.py` as the entrypoint and add `GEMINI_API_KEY` and `GEMINI_MODEL` in **App Settings → Secrets**.
 3. **Hugging Face Spaces:** Create a **Streamlit** Space, upload the repo, and set `GEMINI_API_KEY` and `GEMINI_MODEL` in **Settings → Variables and secrets**.
 
+> **Important for Hosted Notifications:** Hugging Face Spaces and Streamlit Cloud have **ephemeral disks** — local SQLite files are wiped on restart/redeploy. For hosted notification scheduling, configure a managed **Postgres** database (`DATABASE_URL`, e.g. Supabase) and run either:
+> - an always-on worker (`python -m agent.notifications.worker`), **or**
+> - a scheduled cron trigger running `python -m agent.notifications.worker --once` on each invocation.
+
+---
+
+## Automated Appointment Notifications (`feature/notifications`)
+
+### Three-Process Architecture (Database as Source of Truth)
+1. **Streamlit UI (`app.py`):** Collects E.164 phone + versioned consent (`Patient Notification Settings`) and hosts the password-gated `Patient Notifications` dashboard.
+2. **Worker (`python -m agent.notifications.worker`):** Atomically claims due `pending` rows (`status='sending'`), re-checks consent at send time, delivers via `MessageProvider` (`TwilioWhatsApp`, `TwilioSMS`, or `FakeProvider`), retries transient errors up to 3 times, and recovers rows stuck in `sending` after a crash. Use `--once` for cron triggers.
+3. **Webhook API (`uvicorn agent.notifications.webhook:create_webhook_app --factory`):** FastAPI service handling Twilio delivery status callbacks (`delivered` is set **only** by verified callbacks) and inbound `STOP` opt-outs, validating `X-Twilio-Signature` on every request.
+
+### Notification Environment Variables
+- `NOTIFY_MODE`: `dry_run` (default — logs masked phone and sends nothing) | `sandbox` | `live`
+- `DATABASE_URL`: `sqlite:///notifications.db` (default, WAL mode) or `postgresql://...`
+- `DATA_ENCRYPTION_KEY`: Fernet key used to encrypt `phone_e164` at rest
+- `DASHBOARD_PASSWORD`: Required to unlock the `Patient Notifications` tab (constant-time compare; fails closed if unset)
+- `TEST_NUMBER_ALLOWLIST`: Comma-separated E.164 numbers permitted for `Send Test Message`
+- `RETENTION_DAYS`: Default `90` days after appointment date
+- `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`, `TWILIO_SMS_FROM`, `TWILIO_WA_TEMPLATE_EN`, `TWILIO_WA_TEMPLATE_HI`, `TWILIO_STATUS_CALLBACK_URL`
+
+### Production Readiness Disclaimer (WhatsApp & Indian SMS)
+- **This repository does not provide production WhatsApp or Indian SMS compliance out of the box.**
+- **Sandbox success proves nothing about Indian SMS compliance.** Sending live SMS in India requires **DLT registration** (Entity ID registration, approved Sender ID/Header, and DLT-approved message templates).
+- **WhatsApp production** outside an open 24-hour session requires **Meta/Twilio approved Content Templates** (`ContentSid` + variables) configured per language via `TWILIO_WA_TEMPLATE_EN` and `TWILIO_WA_TEMPLATE_HI`.
+
 ---
 
 ## Known Limitations

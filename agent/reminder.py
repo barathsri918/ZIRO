@@ -7,6 +7,7 @@ Why this module uses templates instead of an LLM:
 """
 
 import re
+from datetime import date
 from typing import Literal, Optional
 from dateutil import parser as date_parser
 from pydantic import BaseModel
@@ -20,19 +21,25 @@ class ReminderResult(BaseModel):
     reason: Optional[str] = None
 
 
-def _format_date_clearly(raw_date: str) -> str:
-    """Format an explicit calendar date as 'DD Mon YYYY'; keep relative text verbatim."""
+def parse_appointment_date(raw_date: Optional[str]) -> Optional[date]:
+    """Parse an explicit calendar date (DD/MM/YYYY, DD-Mon-YYYY, YYYY-MM-DD) or return None."""
+    if not raw_date or not raw_date.strip():
+        return None
     cleaned = raw_date.strip()
-    # Only attempt calendar parsing if the string looks like a date with digits.
     if not re.search(r"\d{4}|\d{1,2}[-/]\d{1,2}", cleaned):
-        return cleaned
+        return None
     try:
-        # Prefer day-first for common discharge formats like 15-12-2026 unless ISO YYYY-MM-DD.
         dayfirst = not bool(re.match(r"^\d{4}[-/]", cleaned))
         dt = date_parser.parse(cleaned, dayfirst=dayfirst, fuzzy=False)
-        return dt.strftime("%d %b %Y")
+        return dt.date()
     except (ValueError, OverflowError):
-        return cleaned
+        return None
+
+
+def _format_date_clearly(raw_date: str) -> str:
+    """Format an explicit calendar date as 'DD Mon YYYY'; keep relative text verbatim."""
+    parsed = parse_appointment_date(raw_date)
+    return parsed.strftime("%d %b %Y") if parsed else raw_date.strip()
 
 
 def generate_follow_up_reminder(
