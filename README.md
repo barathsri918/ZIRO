@@ -2,13 +2,13 @@
 
 > **Disclaimer:** Informational only. Does not replace your doctor's or pharmacist's advice.
 
-A safety-first clinical discharge assistant built with Python, Streamlit, `pdfplumber`, Pydantic v2, Google Gemini (`google-genai` SDK), and ReportLab.
+A safety-first clinical discharge assistant built with Python, Streamlit, `pdfplumber`, Pydantic v2, Groq (`groq` SDK), and ReportLab.
 
 ---
 
 ## What It Does
 - **In-memory ingestion:** Extracts text from uploaded PDFs (`pdfplumber`) or pasted text, halting immediately if the document is scanned, image-only, or unreadable (`< 200` chars or `< 50%` alphanumeric).
-- **Verbatim structured extraction:** Uses Gemini (`temperature=0`, `response_schema=Document`) to extract diagnosis, procedures, allergies, medications (with exact `source_quote`), follow-up details, and document warning signs without guessing.
+- **Verbatim structured extraction:** Uses Groq (`temperature=0`, strict `json_schema` from `Document`) to extract diagnosis, procedures, allergies, medications (with exact `source_quote`), follow-up details, and document warning signs without guessing.
 - **Deterministic safety validation & scheduling:** Pure Python verifies `source_quote` against the source text, parses clinical abbreviations (`OD`, `BD`, `TDS`, `QID`, `HS`, `SOS`/`PRN`, `1-0-1`, `AC`/`PC`), detects direct and class-based allergies, flags duplicate/conflicting entries, and builds a slot-based schedule (`Morning`, `Afternoon`, `Night`, `Flexible`, `As Needed`, `Unclear`).
 - **Plain-language explanation & diet guidance:** Rewrites validated diagnosis and medicine purposes at a ~class-6 reading level in **English** or **Hindi**, generates allergy-aware diet dos/don'ts (`General guidance`), and keeps document red flags strictly separate from generic condition guidance.
 - **Care Card PDF & Follow-up Reminder:** Generates a downloadable Devanagari-capable ReportLab PDF and a template-based WhatsApp/SMS follow-up reminder.
@@ -24,7 +24,7 @@ A safety-first clinical discharge assistant built with Python, Streamlit, `pdfpl
 [1. agent/ingest.py] ──(unreadable / scanned)──► STOP & ask for clearer doc
         │ (ok)
         ▼
-[2. agent/extract.py]  (Gemini Call 1: temp=0, Document schema, verbatim + source_quote)
+[2. agent/extract.py]  (Groq Call 1: temp=0, Document schema, verbatim + source_quote)
         │
         ▼
 [3. agent/validate.py] (Pure Python: source_quote check, freq/meal parser, allergy & conflict checks)
@@ -32,8 +32,8 @@ A safety-first clinical discharge assistant built with Python, Streamlit, `pdfpl
         ▼
 [4. agent/schedule.py] (Pure Python: Morning / Afternoon / Night / Flexible / As-needed / Unclear)
         │
-        ├──► [5. agent/explain.py]  (Gemini Call 2: temp=0, validated fields only, EN/HI)
-        ├──► [6. agent/diet.py]     (Gemini Call 3: temp=0, diet dos/don'ts + separated red flags)
+        ├──► [5. agent/explain.py]  (Groq Call 2: temp=0, validated fields only, EN/HI)
+        ├──► [6. agent/diet.py]     (Groq Call 3: temp=0, diet dos/don'ts + separated red flags)
         └──► [7. agent/reminder.py] (Pure Python template: WhatsApp/SMS follow-up)
         │
         ▼
@@ -61,8 +61,8 @@ When a medication is missing its `dose` or has a `null`/unparseable `frequency_a
 
 ## Environment Variables
 Set these in your shell or a local `.env` file (never commit `.env`):
-- `GEMINI_API_KEY`: Your Google Gemini API key.
-- `GEMINI_MODEL`: The Gemini model ID to use (e.g., `gemini-2.5-flash`). Never hardcoded in source.
+- `GROQ_API_KEY`: Your Groq API key.
+- `GROQ_MODEL`: The Groq model ID to use (e.g., `openai/gpt-oss-120b`). Never hardcoded in source.
 
 ---
 
@@ -99,35 +99,21 @@ python -m pytest -v
 
 ## Deployment (Streamlit Cloud / Hugging Face Spaces)
 1. Push the repository (including `assets/fonts/NotoSansDevanagari-Regular.ttf` and `requirements.txt`).
-2. **Streamlit Cloud:** Select `app.py` as the entrypoint and add `GEMINI_API_KEY` and `GEMINI_MODEL` in **App Settings → Secrets**.
-3. **Hugging Face Spaces:** Create a **Streamlit** Space, upload the repo, and set `GEMINI_API_KEY` and `GEMINI_MODEL` in **Settings → Variables and secrets**.
-
-> **Important for Hosted Notifications:** Hugging Face Spaces and Streamlit Cloud have **ephemeral disks** — local SQLite files are wiped on restart/redeploy. For hosted notification scheduling, configure a managed **Postgres** database (`DATABASE_URL`, e.g. Supabase) and run either:
-> - an always-on worker (`python -m agent.notifications.worker`), **or**
-> - a scheduled cron trigger running `python -m agent.notifications.worker --once` on each invocation.
+2. **Streamlit Cloud:** Select `app.py` as the entrypoint and add `GROQ_API_KEY` and `GROQ_MODEL` (plus Twilio & `PUBLIC_BASE_URL` if sharing PDFs) in **App Settings → Secrets**.
+3. **Hugging Face Spaces:** Create a **Streamlit** Space, upload the repo, and set the secrets in **Settings → Variables and secrets**.
 
 ---
 
-## Automated Appointment Notifications (`feature/notifications`)
-
-### Three-Process Architecture (Database as Source of Truth)
-1. **Streamlit UI (`app.py`):** Collects E.164 phone + versioned consent (`Patient Notification Settings`) and hosts the password-gated `Patient Notifications` dashboard.
-2. **Worker (`python -m agent.notifications.worker`):** Atomically claims due `pending` rows (`status='sending'`), re-checks consent at send time, delivers via `MessageProvider` (`TwilioWhatsApp`, `TwilioSMS`, or `FakeProvider`), retries transient errors up to 3 times, and recovers rows stuck in `sending` after a crash. Use `--once` for cron triggers.
-3. **Webhook API (`uvicorn agent.notifications.webhook:create_webhook_app --factory`):** FastAPI service handling Twilio delivery status callbacks (`delivered` is set **only** by verified callbacks) and inbound `STOP` opt-outs, validating `X-Twilio-Signature` on every request.
-
-### Notification Environment Variables
-- `NOTIFY_MODE`: `dry_run` (default — logs masked phone and sends nothing) | `sandbox` | `live`
-- `DATABASE_URL`: `sqlite:///notifications.db` (default, WAL mode) or `postgresql://...`
-- `DATA_ENCRYPTION_KEY`: Fernet key used to encrypt `phone_e164` at rest
-- `DASHBOARD_PASSWORD`: Required to unlock the `Patient Notifications` tab (constant-time compare; fails closed if unset)
-- `TEST_NUMBER_ALLOWLIST`: Comma-separated E.164 numbers permitted for `Send Test Message`
-- `RETENTION_DAYS`: Default `90` days after appointment date
-- `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`, `TWILIO_SMS_FROM`, `TWILIO_WA_TEMPLATE_EN`, `TWILIO_WA_TEMPLATE_HI`, `TWILIO_STATUS_CALLBACK_URL`
-
-### Production Readiness Disclaimer (WhatsApp & Indian SMS)
-- **This repository does not provide production WhatsApp or Indian SMS compliance out of the box.**
-- **Sandbox success proves nothing about Indian SMS compliance.** Sending live SMS in India requires **DLT registration** (Entity ID registration, approved Sender ID/Header, and DLT-approved message templates).
-- **WhatsApp production** outside an open 24-hour session requires **Meta/Twilio approved Content Templates** (`ContentSid` + variables) configured per language via `TWILIO_WA_TEMPLATE_EN` and `TWILIO_WA_TEMPLATE_HI`.
+## Share Generated Care Card via WhatsApp / SMS
+Immediately below **Download Care Card PDF**, hospital staff can share the **exact same generated PDF bytes** with explicit patient consent:
+- **WhatsApp:** Attaches the generated PDF via Twilio WhatsApp `media_url` using a temporary, token-protected in-memory link (`GET /care-card/{token}`). Supports Twilio WhatsApp Sandbox (`TWILIO_WHATSAPP_FROM=whatsapp:+14155238886`).
+- **SMS:** Sends the temporary, expiring download link via Twilio SMS (never a local file path or permanent URL).
+- **Environment variables for sharing:**
+  - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`
+  - `TWILIO_WHATSAPP_FROM` (e.g. `whatsapp:+14155238886`)
+  - `TWILIO_SMS_FROM`
+  - `PUBLIC_BASE_URL` (public HTTPS URL forwarding to `SHARE_SERVER_PORT`, default `8000`, e.g. via ngrok during local testing)
+  - `PDF_LINK_TTL_SECONDS` (default `900`, i.e., 15 minutes)
 
 ---
 

@@ -8,7 +8,7 @@ Why this module receives only already-validated fields:
 import json
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
-from agent._llm import LLMCallError, call_gemini_structured
+from agent._llm import LLMCallError, call_llm_structured
 from agent.schemas import Document
 from agent.validate import UNVERIFIED_STATUS, ValidationResult
 
@@ -82,7 +82,7 @@ def explain_document(
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
 
-    return call_gemini_structured(
+    return call_llm_structured(
         system_instruction=EXPLAIN_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         schema=PlainLanguageExplanation,

@@ -12,7 +12,7 @@ Why this module is structured this way:
 import json
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
-from agent._llm import LLMCallError, call_gemini_structured
+from agent._llm import LLMCallError, call_llm_structured
 from agent.schemas import Document
 
 DIET_SYSTEM_PROMPT = """You are a patient nutrition and discharge-care assistant.
@@ -82,7 +82,7 @@ def generate_diet_and_red_flags(
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
 
-    llm_out = call_gemini_structured(
+    llm_out = call_llm_structured(
         system_instruction=DIET_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         schema=DietLLMOutput,

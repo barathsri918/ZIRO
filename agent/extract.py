@@ -1,13 +1,13 @@
 """Stage 2: Verbatim structured extraction from discharge summary text.
 
 Why this module exists:
-- Uses Gemini ONLY as a verbatim extractor constrained to the Document Pydantic schema.
+- Uses the LLM ONLY as a verbatim extractor constrained to the Document Pydantic schema.
 - Explicitly forbids inferring, correcting, or completing missing fields.
 - Requires an exact contiguous `source_quote` for every medicine so Stage 3
   deterministic code can verify that the LLM did not hallucinate a drug.
 """
 
-from agent._llm import LLMCallError, call_gemini_structured
+from agent._llm import LLMCallError, call_llm_structured
 from agent.schemas import Document
 
 EXTRACTION_SYSTEM_PROMPT = """You are a strict clinical document extractor.
@@ -38,7 +38,7 @@ def extract_document(document_text: str) -> Document:
         "--- DISCHARGE SUMMARY END ---"
     )
 
-    return call_gemini_structured(
+    return call_llm_structured(
         system_instruction=EXTRACTION_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         schema=Document,

@@ -282,3 +282,56 @@ def test_case_07_conflicting_timing():
     assert "different frequencies listed" in val.conflicts[0].reasons
     assert "contradictory meal timing listed" in val.conflicts[0].reasons
     assert not rem.generated
+
+
+def test_single_call_analyze_strips_unverified_and_calls_llm_once():
+    from unittest.mock import patch
+    from agent.analyze import CombinedLLMOutput, analyze_discharge_summary
+    from agent.diet import DietLLMOutput
+
+    source = (SAMPLES_DIR / "sample_01_clean_typed.txt").read_text(encoding="utf-8")
+    fake_output = CombinedLLMOutput(
+        document=Document(
+            diagnosis="Acute Community-Acquired Pneumonia",
+            medicines=[
+                Medicine(
+                    name="Tab Azithromycin",
+                    dose="500 mg",
+                    frequency_as_written="once daily",
+                    meal_timing="after food",
+                    duration="5 days",
+                    source_quote="Tab Azithromycin 500 mg once daily after food for 5 days",
+                ),
+                Medicine(
+                    name="Tab Hallucinated",
+                    dose="10 mg",
+                    frequency_as_written="OD",
+                    source_quote="Not in the document at all",
+                ),
+            ],
+            warning_signs_in_document=["Fever persists beyond 3 days"],
+        ),
+        explanation=PlainLanguageExplanation(
+            language="English",
+            diagnosis_plain="You have a lung infection.",
+            medicine_purposes=[
+                MedicineExplanation(name="Tab Azithromycin", purpose="ask your doctor what this is for"),
+                MedicineExplanation(name="Tab Hallucinated", purpose="Should be stripped"),
+            ],
+        ),
+        diet=DietLLMOutput(
+            dos=["Drink warm fluids"],
+            donts=["Avoid cold drinks"],
+            general_warning_signs=["Severe chest pain"],
+        ),
+    )
+
+    with patch("agent.analyze.call_llm_structured", return_value=fake_output) as mock_call:
+        res = analyze_discharge_summary(source, language="English")
+
+    assert mock_call.call_count == 1
+    assert len(res.schedule.flexible) == 1
+    assert len(res.schedule.unverified) == 1
+    assert [m.name for m in res.explanation.medicine_purposes] == ["Tab Azithromycin"]
+    assert res.diet_red_flags.red_flags_from_document == ["Fever persists beyond 3 days"]
+    assert res.diet_red_flags.red_flags_general == ["Severe chest pain"]
