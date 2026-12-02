@@ -1,7 +1,31 @@
+# Secrets & environment
 .env
+.env.*
+.streamlit/secrets.toml
+
+# Python & virtual environments
 __pycache__/
 *.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Testing & caches
 .pytest_cache/
+.coverage
+htmlcov/
+
+# Databases & logs
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
