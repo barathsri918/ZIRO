@@ -738,6 +738,10 @@ with summary_tab:
         )
 
         feedback_banner = st.session_state.get("auto_schedule_feedback")
+        if reminder.generated and st.session_state.get("saved_patient") is None:
+            st.info(
+                "Save patient details and consent in the **Profile** tab to automatically send and schedule WhatsApp/SMS reminders."
+            )
         if feedback_banner and reminder.generated:
             for imm_rec in feedback_banner.get("immediate_records", []):
                 ch_label = "WhatsApp" if imm_rec.channel == "whatsapp" else "SMS"
@@ -750,6 +754,9 @@ with summary_tab:
                     st.error(
                         f"Immediate {ch_label} reminder failed: {imm_rec.failure_reason}"
                     )
+            for note in feedback_banner.get("notes", []):
+                if "already scheduled" not in note.lower():
+                    st.warning(f"Automated reminder note: {note}")
 
         st.caption(DISCLAIMER_TEXT)
 
