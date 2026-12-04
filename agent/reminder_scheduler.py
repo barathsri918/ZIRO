@@ -52,6 +52,9 @@ DEFAULT_TIMING_OPTION = "1 day before at 9:00 AM"
 DEFAULT_PATIENT_REMINDER_TIMINGS = ["24 hours before", "6 hours before"]
 
 ReminderStatus = Literal["pending", "sending", "sent", "delivered", "failed"]
+ReminderChannel = Literal["whatsapp", "sms"]
+REMINDER_CHANNELS: tuple[ReminderChannel, ...] = ("whatsapp", "sms")
+DEFAULT_PATIENT_REMINDER_CHANNELS: list[ReminderChannel] = ["whatsapp"]
 
 
 class PatientContact(BaseModel):
@@ -61,6 +64,7 @@ class PatientContact(BaseModel):
     patient_name: str
     phone_e164: str
     reminder_timings: list[str]
+    reminder_channels: list[ReminderChannel] = ["whatsapp"]
     consent_given: bool
     created_at: str
     updated_at: str
@@ -75,6 +79,7 @@ class ReminderRecord(BaseModel):
     scheduled_at: str
     language: Literal["English", "Hindi"]
     department: Optional[str] = None
+    channel: ReminderChannel = "whatsapp"
     status: ReminderStatus
     twilio_message_sid: Optional[str] = None
     created_at: str
@@ -128,6 +133,7 @@ class ReminderRepository:
                     scheduled_at TEXT NOT NULL,
                     language TEXT NOT NULL,
                     department TEXT,
+                    channel TEXT NOT NULL DEFAULT 'whatsapp',
                     status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'delivered', 'failed')),
                     twilio_message_sid TEXT,
                     created_at TEXT NOT NULL,
@@ -135,13 +141,18 @@ class ReminderRepository:
                 )
                 """
             )
+            rem_cols = {row[1] for row in conn.execute("PRAGMA table_info(follow_up_reminders)").fetchall()}
+            if "channel" not in rem_cols:
+                conn.execute(
+                    "ALTER TABLE follow_up_reminders ADD COLUMN channel TEXT NOT NULL DEFAULT 'whatsapp'"
+                )
             idx_cols = conn.execute("PRAGMA index_info(idx_unique_active_reminder)").fetchall()
-            if idx_cols and len(idx_cols) < 3:
+            if idx_cols and len(idx_cols) < 4:
                 conn.execute("DROP INDEX IF EXISTS idx_unique_active_reminder")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_reminder
-                ON follow_up_reminders (phone_e164, appointment_date, scheduled_at)
+                ON follow_up_reminders (phone_e164, appointment_date, scheduled_at, channel)
                 WHERE status IN ('pending', 'sending')
                 """
             )
@@ -152,12 +163,18 @@ class ReminderRepository:
                     patient_name TEXT NOT NULL,
                     phone_e164 TEXT NOT NULL UNIQUE,
                     reminder_timings TEXT NOT NULL,
+                    reminder_channels TEXT NOT NULL DEFAULT '["whatsapp"]',
                     consent_given INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            pc_cols = {row[1] for row in conn.execute("PRAGMA table_info(patient_contacts)").fetchall()}
+            if "reminder_channels" not in pc_cols:
+                conn.execute(
+                    "ALTER TABLE patient_contacts ADD COLUMN reminder_channels TEXT NOT NULL DEFAULT '[\"whatsapp\"]'"
+                )
             conn.commit()
 
     @staticmethod
@@ -169,6 +186,7 @@ class ReminderRepository:
             scheduled_at=row["scheduled_at"],
             language=row["language"],
             department=row["department"],
+            channel=row["channel"] if "channel" in row.keys() and row["channel"] else "whatsapp",
             status=row["status"],
             twilio_message_sid=row["twilio_message_sid"],
             created_at=row["created_at"],
@@ -184,6 +202,7 @@ class ReminderRepository:
         language: Literal["English", "Hindi"],
         department: Optional[str],
         created_at: str,
+        channel: ReminderChannel = "whatsapp",
     ) -> ReminderRecord:
         """Insert a new pending reminder or raise ValueError if an active duplicate exists."""
         record = ReminderRecord(
@@ -193,6 +212,7 @@ class ReminderRepository:
             scheduled_at=scheduled_at,
             language=language,
             department=department,
+            channel=channel,
             status="pending",
             twilio_message_sid=None,
             created_at=created_at,
@@ -204,9 +224,9 @@ class ReminderRepository:
                     """
                     INSERT INTO follow_up_reminders (
                         id, phone_e164, appointment_date, scheduled_at,
-                        language, department, status, twilio_message_sid,
+                        language, department, channel, status, twilio_message_sid,
                         created_at, failure_reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
@@ -215,6 +235,7 @@ class ReminderRepository:
                         record.scheduled_at,
                         record.language,
                         record.department,
+                        record.channel,
                         record.status,
                         record.twilio_message_sid,
                         record.created_at,
@@ -224,7 +245,7 @@ class ReminderRepository:
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 raise ValueError(
-                    "An active follow-up reminder is already scheduled for this patient and appointment date."
+                    f"An active {channel.upper()} follow-up reminder is already scheduled for this patient and appointment date."
                 ) from exc
         return record
 
@@ -304,11 +325,17 @@ class ReminderRepository:
     @staticmethod
     def _row_to_patient_contact(row: sqlite3.Row) -> PatientContact:
         timings = json.loads(row["reminder_timings"])
+        channels = (
+            json.loads(row["reminder_channels"])
+            if "reminder_channels" in row.keys() and row["reminder_channels"]
+            else list(DEFAULT_PATIENT_REMINDER_CHANNELS)
+        )
         return PatientContact(
             id=row["id"],
             patient_name=row["patient_name"],
             phone_e164=row["phone_e164"],
             reminder_timings=timings,
+            reminder_channels=channels,
             consent_given=bool(row["consent_given"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -320,11 +347,13 @@ class ReminderRepository:
         patient_name: str,
         phone_e164: str,
         reminder_timings: list[str],
+        reminder_channels: list[ReminderChannel],
         consent_given: bool,
         now_iso: str,
     ) -> PatientContact:
         """Insert or update patient contact details keyed by phone_e164."""
         timings_json = json.dumps(reminder_timings)
+        channels_json = json.dumps(reminder_channels)
         with self._lock, self._connect() as conn:
             existing = conn.execute(
                 "SELECT id, created_at FROM patient_contacts WHERE phone_e164 = ?",
@@ -336,10 +365,10 @@ class ReminderRepository:
                 conn.execute(
                     """
                     UPDATE patient_contacts
-                    SET patient_name = ?, reminder_timings = ?, consent_given = ?, updated_at = ?
+                    SET patient_name = ?, reminder_timings = ?, reminder_channels = ?, consent_given = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (patient_name, timings_json, int(consent_given), now_iso, contact_id),
+                    (patient_name, timings_json, channels_json, int(consent_given), now_iso, contact_id),
                 )
             else:
                 contact_id = uuid.uuid4().hex
@@ -347,15 +376,16 @@ class ReminderRepository:
                 conn.execute(
                     """
                     INSERT INTO patient_contacts (
-                        id, patient_name, phone_e164, reminder_timings,
+                        id, patient_name, phone_e164, reminder_timings, reminder_channels,
                         consent_given, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         contact_id,
                         patient_name,
                         phone_e164,
                         timings_json,
+                        channels_json,
                         int(consent_given),
                         created_at,
                         now_iso,
@@ -367,6 +397,7 @@ class ReminderRepository:
             patient_name=patient_name,
             phone_e164=phone_e164,
             reminder_timings=list(reminder_timings),
+            reminder_channels=list(reminder_channels),
             consent_given=consent_given,
             created_at=created_at,
             updated_at=now_iso,
@@ -536,8 +567,11 @@ class FollowUpReminderScheduler:
         source_text: Optional[str],
         language: Literal["English", "Hindi"] = "English",
         timing_option: str = DEFAULT_TIMING_OPTION,
+        channel: ReminderChannel = "whatsapp",
     ) -> ReminderRecord:
         """Validate inputs, persist pending reminder, and schedule APScheduler job."""
+        if channel not in REMINDER_CHANNELS:
+            raise ValueError(f"Unsupported reminder channel '{channel}'. Choose from: {', '.join(REMINDER_CHANNELS)}")
         phone_e164, appt_date, now_ist, dept = self._validate_reminder_inputs(
             raw_phone=raw_phone,
             consent_given=consent_given,
@@ -560,13 +594,15 @@ class FollowUpReminderScheduler:
             language=language,
             department=dept,
             created_at=now_ist.isoformat(),
+            channel=channel,
         )
 
         if self._started:
             self._register_job(record.id, scheduled_at)
 
         logger.info(
-            "Scheduled follow-up reminder id=%s recipient=%s appt=%s run_at=%s",
+            "Scheduled %s follow-up reminder id=%s recipient=%s appt=%s run_at=%s",
+            channel,
             record.id,
             mask_phone(record.phone_e164),
             record.appointment_date,
@@ -580,14 +616,15 @@ class FollowUpReminderScheduler:
         patient_name: str,
         raw_phone: str,
         reminder_timings: Optional[list[str]] = None,
+        reminder_channels: Optional[list[ReminderChannel]] = None,
         consent_given: bool = True,
     ) -> PatientContact:
-        """Validate and persist patient name, mobile number, and reminder timings."""
+        """Validate and persist patient name, mobile number, reminder timings, and channels."""
         cleaned_name = (patient_name or "").strip()
         if not cleaned_name:
             raise ValueError("Patient name is required.")
         if not consent_given:
-            raise ValueError("Explicit patient consent is required to save details for WhatsApp reminders.")
+            raise ValueError("Explicit patient consent is required to save details for automated reminders.")
 
         phone_e164 = validate_phone_e164(raw_phone)
         timings = list(reminder_timings) if reminder_timings else list(DEFAULT_PATIENT_REMINDER_TIMINGS)
@@ -596,11 +633,17 @@ class FollowUpReminderScheduler:
                 valid = ", ".join(REMINDER_TIMING_OPTIONS.keys())
                 raise ValueError(f"Unsupported reminder timing '{t}'. Choose from: {valid}")
 
+        channels = list(reminder_channels) if reminder_channels else list(DEFAULT_PATIENT_REMINDER_CHANNELS)
+        for ch in channels:
+            if ch not in REMINDER_CHANNELS:
+                raise ValueError(f"Unsupported reminder channel '{ch}'. Choose from: {', '.join(REMINDER_CHANNELS)}")
+
         now_ist = self._now_fn()
         return self.repo.save_patient_contact(
             patient_name=cleaned_name,
             phone_e164=phone_e164,
             reminder_timings=timings,
+            reminder_channels=channels,
             consent_given=consent_given,
             now_iso=now_ist.isoformat(),
         )
@@ -614,8 +657,11 @@ class FollowUpReminderScheduler:
         follow_up_department: Optional[str],
         source_text: Optional[str],
         language: Literal["English", "Hindi"] = "English",
+        channel: ReminderChannel = "whatsapp",
     ) -> Optional[ReminderRecord]:
-        """Validate inputs, persist a reminder record, and send via WhatsApp immediately."""
+        """Validate inputs, persist a reminder record, and send immediately via WhatsApp or SMS."""
+        if channel not in REMINDER_CHANNELS:
+            raise ValueError(f"Unsupported reminder channel '{channel}'. Choose from: {', '.join(REMINDER_CHANNELS)}")
         phone_e164, appt_date, now_ist, dept = self._validate_reminder_inputs(
             raw_phone=raw_phone,
             consent_given=consent_given,
@@ -631,6 +677,7 @@ class FollowUpReminderScheduler:
             language=language,
             department=dept,
             created_at=now_ist.isoformat(),
+            channel=channel,
         )
         return self.execute_reminder(record.id)
 
@@ -644,52 +691,63 @@ class FollowUpReminderScheduler:
         language: Literal["English", "Hindi"] = "English",
         send_immediately: bool = False,
     ) -> tuple[list[ReminderRecord], list[str]]:
-        """Schedule configured reminder timings (and optionally send immediately) for a saved patient.
+        """Schedule configured reminder timings and channels (and optionally send immediately).
 
         Returns (scheduled_records, notes) where notes explains any skipped/duplicate timings.
         """
         scheduled: list[ReminderRecord] = []
         notes: list[str] = []
+        channels = patient.reminder_channels or list(DEFAULT_PATIENT_REMINDER_CHANNELS)
 
         if send_immediately:
-            try:
-                imm_rec = self.send_immediate_reminder(
-                    raw_phone=patient.phone_e164,
-                    consent_given=patient.consent_given,
-                    follow_up_date=follow_up_date,
-                    follow_up_department=follow_up_department,
-                    source_text=source_text,
-                    language=language,
-                )
-                if imm_rec is not None:
-                    scheduled.append(imm_rec)
-            except ValueError as exc:
-                notes.append(f"Immediate: {exc}")
+            for ch in channels:
+                try:
+                    imm_rec = self.send_immediate_reminder(
+                        raw_phone=patient.phone_e164,
+                        consent_given=patient.consent_given,
+                        follow_up_date=follow_up_date,
+                        follow_up_department=follow_up_department,
+                        source_text=source_text,
+                        language=language,
+                        channel=ch,
+                    )
+                    if imm_rec is not None:
+                        scheduled.append(imm_rec)
+                except ValueError as exc:
+                    notes.append(f"Immediate ({ch.upper()}): {exc}")
 
         for timing in patient.reminder_timings:
-            try:
-                rec = self.schedule_reminder(
-                    raw_phone=patient.phone_e164,
-                    consent_given=patient.consent_given,
-                    follow_up_date=follow_up_date,
-                    follow_up_department=follow_up_department,
-                    source_text=source_text,
-                    language=language,
-                    timing_option=timing,
-                )
-                scheduled.append(rec)
-            except ValueError as exc:
-                notes.append(f"{timing}: {exc}")
+            for ch in channels:
+                try:
+                    rec = self.schedule_reminder(
+                        raw_phone=patient.phone_e164,
+                        consent_given=patient.consent_given,
+                        follow_up_date=follow_up_date,
+                        follow_up_department=follow_up_department,
+                        source_text=source_text,
+                        language=language,
+                        timing_option=timing,
+                        channel=ch,
+                    )
+                    scheduled.append(rec)
+                except ValueError as exc:
+                    notes.append(f"{timing} ({ch.upper()}): {exc}")
 
         return scheduled, notes
 
-    def _build_twilio_client(self) -> tuple[Any, str, str, Optional[str]]:
+    def _build_twilio_client(self, channel: ReminderChannel = "whatsapp") -> tuple[Any, str, str, Optional[str]]:
         account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
         auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
-        wa_from = os.getenv("TWILIO_WHATSAPP_FROM", "")
-        template_sid = os.getenv("TWILIO_WHATSAPP_TEMPLATE_SID", "").strip() or None
 
-        from_addr = normalize_whatsapp_from(wa_from)
+        if channel == "sms":
+            from_addr = os.getenv("TWILIO_SMS_FROM", "").strip()
+            if not from_addr:
+                raise ValueError("TWILIO_SMS_FROM is not configured.")
+            template_sid = None
+        else:
+            wa_from = os.getenv("TWILIO_WHATSAPP_FROM", "")
+            from_addr = normalize_whatsapp_from(wa_from)
+            template_sid = os.getenv("TWILIO_WHATSAPP_TEMPLATE_SID", "").strip() or None
 
         if self._twilio_client_factory is not None:
             return self._twilio_client_factory(), from_addr, auth_token, template_sid
@@ -707,9 +765,9 @@ class FollowUpReminderScheduler:
 
         secrets_tuple: tuple[str, ...] = ()
         try:
-            client, from_addr, auth_token, template_sid = self._build_twilio_client()
+            client, from_addr, auth_token, template_sid = self._build_twilio_client(channel=record.channel)
             secrets_tuple = (auth_token,)
-            to_addr = f"whatsapp:{record.phone_e164}"
+            to_addr = record.phone_e164 if record.channel == "sms" else f"whatsapp:{record.phone_e164}"
 
             reminder_res = generate_follow_up_reminder(
                 follow_up_date=record.appointment_date,
@@ -724,7 +782,7 @@ class FollowUpReminderScheduler:
                 "from_": from_addr,
                 "to": to_addr,
             }
-            if template_sid:
+            if record.channel == "whatsapp" and template_sid:
                 # Approved WhatsApp Content Template for business-initiated messages
                 # outside the 24-hour customer-service window.
                 appt_formatted = date.fromisoformat(record.appointment_date).strftime("%d %b %Y")
@@ -736,7 +794,7 @@ class FollowUpReminderScheduler:
                     }
                 )
             else:
-                # Free-form text (valid in Twilio WhatsApp Sandbox or active 24h session).
+                # Free-form text (SMS or WhatsApp Sandbox / active 24h session).
                 create_kwargs["body"] = reminder_res.reminder_text
 
             msg = client.messages.create(**create_kwargs)
@@ -780,7 +838,7 @@ class FollowUpReminderScheduler:
         if record is None or not record.twilio_message_sid or record.status != "sent":
             return record
 
-        client, _, auth_token, _ = self._build_twilio_client()
+        client, _, auth_token, _ = self._build_twilio_client(channel=record.channel)
         try:
             msg = client.messages(record.twilio_message_sid).fetch()
             twilio_status = (getattr(msg, "status", "") or "").lower()
@@ -858,13 +916,16 @@ class FollowUpReminderScheduler:
 
 
 __all__ = [
+    "DEFAULT_PATIENT_REMINDER_CHANNELS",
     "DEFAULT_PATIENT_REMINDER_TIMINGS",
     "DEFAULT_REMINDER_DB_PATH",
     "DEFAULT_TIMING_OPTION",
     "FollowUpReminderScheduler",
     "IST",
     "PatientContact",
+    "REMINDER_CHANNELS",
     "REMINDER_TIMING_OPTIONS",
+    "ReminderChannel",
     "ReminderRecord",
     "ReminderRepository",
     "compute_scheduled_datetime",

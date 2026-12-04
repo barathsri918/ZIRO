@@ -15,6 +15,7 @@ from agent.reminder_scheduler import (
     DEFAULT_REMINDER_DB_PATH,
     FollowUpReminderScheduler,
     PatientContact,
+    REMINDER_CHANNELS,
     REMINDER_TIMING_OPTIONS,
 )
 from agent.render_pdf import DISCLAIMER_TEXT, render_care_card_pdf
@@ -38,7 +39,7 @@ st.caption(DISCLAIMER_TEXT)
 # ---------------------------------------------------------
 
 @st.cache_resource
-def _get_reminder_scheduler(_version: int = 3) -> FollowUpReminderScheduler:
+def _get_reminder_scheduler(_version: int = 4) -> FollowUpReminderScheduler:
     """Create and start the reminder scheduler once."""
     db_path = os.getenv(
         "REMINDER_DB_PATH",
@@ -163,11 +164,28 @@ def _render_profile_tab() -> None:
         options=list(REMINDER_TIMING_OPTIONS.keys()),
         default=default_timings,
         key="patient_reminder_timings",
-        help="Select when to send automated WhatsApp reminders before the follow-up date (e.g., 24 hours before, 6 hours before).",
+        help="Select when to send automated reminders before the follow-up date (e.g., 24 hours before, 6 hours before).",
+    )
+
+    default_channels = (
+        [c for c in saved_patient.reminder_channels if c in REMINDER_CHANNELS]
+        if saved_patient and getattr(saved_patient, "reminder_channels", None)
+        else list(REMINDER_CHANNELS)
+    )
+    if not default_channels:
+        default_channels = list(REMINDER_CHANNELS)
+
+    selected_channels = st.multiselect(
+        "Reminder Channels",
+        options=list(REMINDER_CHANNELS),
+        default=default_channels,
+        format_func=lambda c: "WhatsApp" if c == "whatsapp" else "SMS",
+        key="patient_reminder_channels",
+        help="Choose whether to send automated follow-up reminders via WhatsApp, SMS, or both.",
     )
 
     patient_consent_input = st.checkbox(
-        "I confirm the patient has given explicit consent to save their details and receive automated WhatsApp follow-up reminders.",
+        "I confirm the patient has given explicit consent to save their details and receive automated WhatsApp/SMS follow-up reminders.",
         value=saved_patient.consent_given if saved_patient else False,
         key="patient_consent_input",
     )
@@ -175,12 +193,15 @@ def _render_profile_tab() -> None:
     if st.button("Save Patient Details", key="save_patient_details_btn"):
         if not selected_timings:
             st.warning("Please select at least one reminder timing (e.g., 24 hours before, 6 hours before).")
+        elif not selected_channels:
+            st.warning("Please select at least one reminder channel (WhatsApp or SMS).")
         else:
             try:
                 saved_patient = _reminder_scheduler.save_patient_details(
                     patient_name=patient_name_input,
                     raw_phone=patient_phone_input,
                     reminder_timings=selected_timings,
+                    reminder_channels=selected_channels,
                     consent_given=patient_consent_input,
                 )
                 st.session_state["saved_patient"] = saved_patient
@@ -199,10 +220,10 @@ def _render_profile_tab() -> None:
                         st.session_state["care_card_immediate_sent"] = True
                     st.session_state["auto_schedule_feedback"] = {
                         "scheduled_count": len(scheduled_recs),
-                        "immediate_record": (
-                            next((r for r in scheduled_recs if r.status != "pending"), None)
+                        "immediate_records": (
+                            [r for r in scheduled_recs if r.status != "pending"]
                             if should_send_now
-                            else None
+                            else []
                         ),
                         "notes": notes,
                     }
@@ -210,9 +231,14 @@ def _render_profile_tab() -> None:
                 st.error(str(exc))
 
     if saved_patient is not None:
+        channels_display = ", ".join(
+            "WhatsApp" if c == "whatsapp" else "SMS"
+            for c in getattr(saved_patient, "reminder_channels", ["whatsapp"])
+        )
         st.caption(
             f"Active Saved Patient: **{saved_patient.patient_name}** | "
             f"Mobile: `{saved_patient.phone_e164}` | "
+            f"Channels: {channels_display} | "
             f"Reminders: {', '.join(saved_patient.reminder_timings)}"
         )
 
@@ -390,7 +416,7 @@ with summary_tab:
                 st.session_state["care_card_immediate_sent"] = True
             st.session_state["auto_schedule_feedback"] = {
                 "scheduled_count": len(scheduled_recs),
-                "immediate_record": next((r for r in scheduled_recs if r.status != "pending"), None),
+                "immediate_records": [r for r in scheduled_recs if r.status != "pending"],
                 "notes": notes,
             }
         else:
@@ -713,16 +739,16 @@ with summary_tab:
 
         feedback_banner = st.session_state.get("auto_schedule_feedback")
         if feedback_banner and reminder.generated:
-            imm_rec = feedback_banner.get("immediate_record")
-            if imm_rec is not None:
+            for imm_rec in feedback_banner.get("immediate_records", []):
+                ch_label = "WhatsApp" if imm_rec.channel == "whatsapp" else "SMS"
                 if imm_rec.status in {"sent", "delivered"}:
                     st.success(
-                        f"Immediate WhatsApp follow-up reminder sent to `{imm_rec.phone_e164}` "
+                        f"Immediate {ch_label} follow-up reminder sent to `{imm_rec.phone_e164}` "
                         f"(SID: `{imm_rec.twilio_message_sid}`)."
                     )
                 elif imm_rec.status == "failed":
                     st.error(
-                        f"Immediate WhatsApp reminder failed: {imm_rec.failure_reason}"
+                        f"Immediate {ch_label} reminder failed: {imm_rec.failure_reason}"
                     )
 
         st.caption(DISCLAIMER_TEXT)
@@ -788,12 +814,12 @@ with summary_tab:
 
             if verified_appt_date is not None and reminder.reminder_text:
                 st.divider()
-                st.subheader("Automated WhatsApp Follow-up Reminders")
+                st.subheader("Automated Follow-up Reminders (WhatsApp & SMS)")
 
                 if current_patient is None:
                     st.info(
-                        "Save the patient's name and mobile number in the **Patient Details** section above "
-                        "to automatically schedule WhatsApp reminders for this follow-up date."
+                        "Save the patient's name and mobile number in the **Profile** tab "
+                        "to automatically schedule WhatsApp & SMS reminders for this follow-up date."
                     )
                 else:
                     st.caption(
@@ -813,8 +839,9 @@ with summary_tab:
                     )
                     if appt_records:
                         for rec in appt_records:
+                            ch_label = "WhatsApp" if getattr(rec, "channel", "whatsapp") == "whatsapp" else "SMS"
                             st.markdown(
-                                f"- **Scheduled:** `{rec.scheduled_at}` | "
+                                f"- **[{ch_label}]** **Scheduled:** `{rec.scheduled_at}` | "
                                 f"**Status:** `{rec.status}`"
                                 + (
                                     f" | **Twilio SID:** `{rec.twilio_message_sid}`"

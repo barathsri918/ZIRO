@@ -266,6 +266,7 @@ def test_no_sensitive_medical_info_stored(tmp_path):
             "scheduled_at",
             "language",
             "department",
+            "channel",
             "status",
             "twilio_message_sid",
             "created_at",
@@ -396,3 +397,73 @@ def test_immediate_reminder_runs_even_when_24h_slot_is_past(tmp_path, monkeypatc
         assert len(fake_msgs.calls) == 1
     finally:
         sched.shutdown(wait=False)
+
+
+def test_sms_and_whatsapp_immediate_and_scheduled_reminders(tmp_path, monkeypatch):
+    monkeypatch.setenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886")
+    monkeypatch.setenv("TWILIO_SMS_FROM", "+15105097915")
+    monkeypatch.delenv("TWILIO_WHATSAPP_TEMPLATE_SID", raising=False)
+
+    fake_msgs = _FakeMessages(sid="SMdual1234567890abcdef1234567890", status="queued")
+    sched, _, _ = _make_scheduler(tmp_path, fake_messages=fake_msgs)
+    sched.start()
+    try:
+        patient = sched.save_patient_details(
+            patient_name="Sita Devi",
+            raw_phone="+91 98765 43210",
+            reminder_timings=["24 hours before"],
+            reminder_channels=["whatsapp", "sms"],
+            consent_given=True,
+        )
+        assert patient.reminder_channels == ["whatsapp", "sms"]
+
+        records, notes = sched.schedule_reminders_for_patient(
+            patient=patient,
+            follow_up_date="20-12-2026",
+            follow_up_department="Medicine OPD",
+            source_text="Follow up on 20-12-2026 at Medicine OPD.",
+            language="English",
+            send_immediately=True,
+        )
+        assert notes == []
+        assert len(records) == 4
+
+        sent_records = [r for r in records if r.status == "sent"]
+        pending_records = [r for r in records if r.status == "pending"]
+        assert {r.channel for r in sent_records} == {"whatsapp", "sms"}
+        assert {r.channel for r in pending_records} == {"whatsapp", "sms"}
+
+        assert len(fake_msgs.calls) == 2
+        wa_call = next(c for c in fake_msgs.calls if c["to"].startswith("whatsapp:"))
+        sms_call = next(c for c in fake_msgs.calls if not c["to"].startswith("whatsapp:"))
+
+        assert wa_call["from_"] == "whatsapp:+14155238886"
+        assert wa_call["to"] == "whatsapp:+919876543210"
+        assert "20 Dec 2026" in wa_call["body"]
+
+        assert sms_call["from_"] == "+15105097915"
+        assert sms_call["to"] == "+919876543210"
+        assert "content_sid" not in sms_call
+        assert "20 Dec 2026" in sms_call["body"]
+    finally:
+        sched.shutdown(wait=False)
+
+
+def test_sms_missing_from_number_records_failed(tmp_path, monkeypatch):
+    monkeypatch.delenv("TWILIO_SMS_FROM", raising=False)
+    fake_msgs = _FakeMessages()
+    sched, _, _ = _make_scheduler(tmp_path, fake_messages=fake_msgs)
+
+    rec = sched.send_immediate_reminder(
+        raw_phone="+919876543210",
+        consent_given=True,
+        follow_up_date="20-12-2026",
+        follow_up_department="Medicine OPD",
+        source_text="Follow up on 20-12-2026 at Medicine OPD.",
+        channel="sms",
+    )
+    assert rec is not None
+    assert rec.channel == "sms"
+    assert rec.status == "failed"
+    assert "TWILIO_SMS_FROM" in (rec.failure_reason or "")
+    assert len(fake_msgs.calls) == 0
