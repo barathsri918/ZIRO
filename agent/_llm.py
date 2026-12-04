@@ -96,10 +96,17 @@ def call_llm_structured(
 
     Retries at most once on API error or JSON/schema validation failure.
     """
-    load_dotenv()
+    if not os.getenv("GEMINI_API_KEY") and not os.getenv("GROQ_API_KEY"):
+        load_dotenv()
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not groq_key and gemini_key.startswith("gsk_"):
+        groq_key = gemini_key
     if groq_key:
-        groq_model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
+        groq_model = os.getenv("GROQ_MODEL", "").strip()
+        if not groq_model:
+            gm = os.getenv("GEMINI_MODEL", "").strip()
+            groq_model = gm if (gm and not gm.startswith("gemini")) else DEFAULT_GROQ_MODEL
         return _call_groq_structured(
             api_key=groq_key,
             model=groq_model,

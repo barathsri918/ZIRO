@@ -346,7 +346,7 @@ def test_gemini_structured_caller_and_retry_failure():
     mock_client.models.generate_content.return_value = MagicMock(
         text='{"diagnosis": "Viral Fever", "procedures": null, "allergies": null, "medicines": null, "follow_up_date": null, "follow_up_department": null, "warning_signs_in_document": null}'
     )
-    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash"}):
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash", "GROQ_API_KEY": ""}):
         with patch("agent._llm.genai.Client", return_value=mock_client):
             doc = call_llm_structured(
                 system_instruction="Extract",
@@ -358,7 +358,7 @@ def test_gemini_structured_caller_and_retry_failure():
     # Malformed JSON retries once and raises LLMCallError cleanly.
     mock_client.models.generate_content.reset_mock()
     mock_client.models.generate_content.return_value = MagicMock(text="not-json")
-    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash"}):
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash", "GROQ_API_KEY": ""}):
         with patch("agent._llm.genai.Client", return_value=mock_client):
             with pytest.raises(LLMCallError):
                 call_llm_structured(
