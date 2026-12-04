@@ -217,7 +217,7 @@ def _render_profile_tab() -> None:
         )
 
 
-summary_tab, profile_tab = st.tabs(["📄 Summary", "👤 Profile"])
+summary_tab, profile_tab = st.tabs(["Summary", "Profile"])
 
 with profile_tab:
     _render_profile_tab()
