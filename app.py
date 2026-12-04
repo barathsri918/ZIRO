@@ -38,7 +38,7 @@ st.caption(DISCLAIMER_TEXT)
 # ---------------------------------------------------------
 
 @st.cache_resource
-def _get_reminder_scheduler(_version: int = 2) -> FollowUpReminderScheduler:
+def _get_reminder_scheduler(_version: int = 3) -> FollowUpReminderScheduler:
     """Create and start the reminder scheduler once."""
     db_path = os.getenv(
         "REMINDER_DB_PATH",
@@ -50,7 +50,7 @@ def _get_reminder_scheduler(_version: int = 2) -> FollowUpReminderScheduler:
 
 
 _reminder_scheduler = _get_reminder_scheduler()
-if not hasattr(_reminder_scheduler, "send_test_whatsapp_now"):
+if not hasattr(_reminder_scheduler, "send_immediate_reminder"):
     _get_reminder_scheduler.clear()
     _reminder_scheduler = _get_reminder_scheduler()
 
@@ -58,8 +58,10 @@ if not hasattr(_reminder_scheduler, "send_test_whatsapp_now"):
 def _auto_schedule_for_saved_patient(
     patient: PatientContact,
     care_result: dict,
+    *,
+    send_immediately: bool = True,
 ) -> tuple[list, list[str]]:
-    """Automatically schedule WhatsApp reminders when a follow-up date is present."""
+    """Send immediate reminder (if requested) and schedule future WhatsApp reminders."""
     doc_obj = care_result["doc"]
     appt_date = parse_appointment_date(doc_obj.follow_up_date)
     if appt_date is None:
@@ -70,6 +72,7 @@ def _auto_schedule_for_saved_patient(
         follow_up_department=doc_obj.follow_up_department,
         source_text=care_result.get("source_text"),
         language=care_result.get("language", "English"),
+        send_immediately=send_immediately,
     )
 
 
@@ -204,9 +207,21 @@ if st.button("Save Patient Details", key="save_patient_details_btn"):
             )
             existing_result = st.session_state.get("care_card_result")
             if existing_result:
-                scheduled_recs, notes = _auto_schedule_for_saved_patient(saved_patient, existing_result)
+                should_send_now = not st.session_state.get("care_card_immediate_sent", False)
+                scheduled_recs, notes = _auto_schedule_for_saved_patient(
+                    saved_patient,
+                    existing_result,
+                    send_immediately=should_send_now,
+                )
+                if should_send_now and parse_appointment_date(existing_result["doc"].follow_up_date) is not None:
+                    st.session_state["care_card_immediate_sent"] = True
                 st.session_state["auto_schedule_feedback"] = {
                     "scheduled_count": len(scheduled_recs),
+                    "immediate_record": (
+                        next((r for r in scheduled_recs if r.status != "pending"), None)
+                        if should_send_now
+                        else None
+                    ),
                     "notes": notes,
                 }
         except ValueError as exc:
@@ -378,6 +393,7 @@ if st.button("Generate Care Card", type="primary"):
 
     # Reset confirmation checkboxes whenever a new Care Card is generated.
     st.session_state["facts_reviewed_confirm"] = False
+    st.session_state["care_card_immediate_sent"] = False
     st.session_state["care_card_result"] = {
         "doc": analysis.doc,
         "validation": analysis.validation,
@@ -394,9 +410,13 @@ if st.button("Generate Care Card", type="primary"):
         scheduled_recs, notes = _auto_schedule_for_saved_patient(
             active_patient,
             st.session_state["care_card_result"],
+            send_immediately=True,
         )
+        if parse_appointment_date(analysis.doc.follow_up_date) is not None:
+            st.session_state["care_card_immediate_sent"] = True
         st.session_state["auto_schedule_feedback"] = {
             "scheduled_count": len(scheduled_recs),
+            "immediate_record": next((r for r in scheduled_recs if r.status != "pending"), None),
             "notes": notes,
         }
     else:
@@ -716,6 +736,20 @@ if result:
         language=card_lang,
         source_text=result.get("source_text"),
     )
+
+    feedback_banner = st.session_state.get("auto_schedule_feedback")
+    if feedback_banner and reminder.generated:
+        imm_rec = feedback_banner.get("immediate_record")
+        if imm_rec is not None:
+            if imm_rec.status in {"sent", "delivered"}:
+                st.success(
+                    f"Immediate WhatsApp follow-up reminder sent to `{imm_rec.phone_e164}` "
+                    f"(SID: `{imm_rec.twilio_message_sid}`)."
+                )
+            elif imm_rec.status == "failed":
+                st.error(
+                    f"Immediate WhatsApp reminder failed: {imm_rec.failure_reason}"
+                )
 
     st.caption(DISCLAIMER_TEXT)
 

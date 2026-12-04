@@ -324,3 +324,75 @@ def test_save_patient_details_and_schedule_24h_6h_reminders(tmp_path):
         assert len(notes_again) == 2
     finally:
         sched.shutdown(wait=False)
+
+
+def test_immediate_and_scheduled_reminders_for_patient(tmp_path, monkeypatch):
+    monkeypatch.setenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886")
+    monkeypatch.delenv("TWILIO_WHATSAPP_TEMPLATE_SID", raising=False)
+
+    fake_msgs = _FakeMessages(sid="SMimm1234567890abcdef1234567890ab", status="queued")
+    sched, _, _ = _make_scheduler(tmp_path, fake_messages=fake_msgs)
+    sched.start()
+    try:
+        patient = sched.save_patient_details(
+            patient_name="Sita Devi",
+            raw_phone="+91 98765 43210",
+            reminder_timings=["24 hours before"],
+            consent_given=True,
+        )
+        records, notes = sched.schedule_reminders_for_patient(
+            patient=patient,
+            follow_up_date="20-12-2026",
+            follow_up_department="Medicine OPD",
+            source_text="Follow up on 20-12-2026 at Medicine OPD.",
+            language="English",
+            send_immediately=True,
+        )
+        assert notes == []
+        assert len(records) == 2
+
+        imm_rec, sched_rec = records[0], records[1]
+        assert imm_rec.status == "sent"
+        assert imm_rec.twilio_message_sid == "SMimm1234567890abcdef1234567890ab"
+        assert imm_rec.scheduled_at == "2026-12-10T10:00:00+05:30"
+        assert len(fake_msgs.calls) == 1
+        assert "20 Dec 2026" in fake_msgs.calls[0]["body"]
+
+        assert sched_rec.status == "pending"
+        assert sched_rec.scheduled_at == "2026-12-19T09:00:00+05:30"
+        assert sched.scheduler.get_job(f"followup_{sched_rec.id}") is not None
+    finally:
+        sched.shutdown(wait=False)
+
+
+def test_immediate_reminder_runs_even_when_24h_slot_is_past(tmp_path, monkeypatch):
+    monkeypatch.setenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886")
+    monkeypatch.delenv("TWILIO_WHATSAPP_TEMPLATE_SID", raising=False)
+
+    # Appointment is tomorrow (Dec 20), now is Dec 19 at 10:00 AM -> 24h-before 9:00 AM slot already passed.
+    now = datetime(2026, 12, 19, 10, 0, tzinfo=IST)
+    fake_msgs = _FakeMessages(sid="SMsame00000000000000000000000000", status="queued")
+    sched, _, _ = _make_scheduler(tmp_path, now=now, fake_messages=fake_msgs)
+    sched.start()
+    try:
+        patient = sched.save_patient_details(
+            patient_name="Sita Devi",
+            raw_phone="+919876543210",
+            reminder_timings=["24 hours before"],
+            consent_given=True,
+        )
+        records, notes = sched.schedule_reminders_for_patient(
+            patient=patient,
+            follow_up_date="20-12-2026",
+            follow_up_department="Medicine OPD",
+            source_text="Follow up on 20-12-2026 at Medicine OPD.",
+            language="English",
+            send_immediately=True,
+        )
+        assert len(records) == 1
+        assert records[0].status == "sent"
+        assert len(notes) == 1
+        assert "in the past" in notes[0]
+        assert len(fake_msgs.calls) == 1
+    finally:
+        sched.shutdown(wait=False)

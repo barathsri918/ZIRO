@@ -11,7 +11,7 @@ A safety-first clinical discharge assistant built with Python, Streamlit, `pdfpl
 - **Single-call structured extraction, explanation & diet:** Uses Google Gemini (`temperature=0`, `response_schema=CombinedLLMOutput`) in `agent/analyze.py` to extract diagnosis, procedures, allergies, medications (with exact `source_quote`), plain-language explanation (EN/HI), and diet dos/don'ts without guessing.
 - **Deterministic safety validation & scheduling:** Pure Python (`agent/validate.py`, `agent/schedule.py`) verifies `source_quote` against the source text, parses clinical abbreviations (`OD`, `BD`, `TDS`, `QID`, `HS`, `SOS`/`PRN`, `1-0-1`, `AC`/`PC`), detects direct and class-based allergies, flags duplicate/conflicting entries, and builds a slot-based schedule (`Morning`, `Afternoon`, `Night`, `Flexible`, `As Needed`, `Unclear`).
 - **Source & Extracted Facts Review:** Displays extracted fields and `source_quote`s for patient/caregiver confirmation before downloading or sharing the Care Card.
-- **Care Card PDF, Reminder & Sharing:** Generates a downloadable Devanagari-capable ReportLab PDF (`agent/render_pdf.py`), a template-based follow-up reminder (`agent/reminder.py`), and temporary access-controlled WhatsApp/SMS PDF sharing (`agent/share.py`).
+- **Care Card PDF, Reminder & Sharing:** Generates a downloadable Devanagari-capable ReportLab PDF (`agent/render_pdf.py`), a template-based follow-up reminder (`agent/reminder.py`), automated text-only WhatsApp follow-up scheduling (`agent/reminder_scheduler.py`), and temporary access-controlled WhatsApp/SMS PDF sharing (`agent/share.py`).
 
 ---
 
@@ -33,7 +33,8 @@ A safety-first clinical discharge assistant built with Python, Streamlit, `pdfpl
         ▼
 [app.py (Streamlit UI + Facts Review)]
         ├──► [agent/render_pdf.py (ReportLab + NotoSansDevanagari)]
-        └──► [agent/share.py (In-memory temp token server + Twilio WhatsApp/SMS)]
+        ├──► [agent/share.py (In-memory temp token server + Twilio WhatsApp/SMS)]
+        └──► [agent/reminder_scheduler.py (APScheduler + SQLite text-only WhatsApp reminders)]
 ```
 
 ---
@@ -76,6 +77,8 @@ python -m pytest -v
 ```
 - `tests/test_validate.py`: Unit tests for every deterministic validation and frequency-parsing rule.
 - `tests/test_samples.py`: Integration tests over the 7 synthetic discharge summaries in `tests/samples/`.
+- `tests/test_share.py`: Unit tests for temporary PDF token sharing and Twilio WhatsApp/SMS helpers.
+- `tests/test_reminder_scheduler.py`: Unit tests for SQLite-backed APScheduler follow-up reminder scheduling.
 
 ---
 
@@ -107,9 +110,11 @@ Immediately below **Download Care Card PDF**, hospital staff can share the **exa
 - **Environment variables for sharing:**
   - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`
   - `TWILIO_WHATSAPP_FROM` (e.g. `whatsapp:+14155238886`)
+  - `TWILIO_WHATSAPP_TEMPLATE_SID` (optional Twilio Content Template SID for business-initiated WhatsApp reminders)
   - `TWILIO_SMS_FROM`
   - `PUBLIC_BASE_URL` (public HTTPS URL forwarding to `SHARE_SERVER_PORT`, default `8000`, e.g. via ngrok during local testing)
   - `PDF_LINK_TTL_SECONDS` (default `900`, i.e., 15 minutes)
+  - `REMINDER_DB_PATH` (optional SQLite path for `agent/reminder_scheduler.py`, default `data/follow_up_reminders.db`)
 
 ---
 

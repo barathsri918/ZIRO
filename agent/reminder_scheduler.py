@@ -487,7 +487,7 @@ class FollowUpReminderScheduler:
             misfire_grace_time=300,
         )
 
-    def schedule_reminder(
+    def _validate_reminder_inputs(
         self,
         *,
         raw_phone: str,
@@ -495,10 +495,9 @@ class FollowUpReminderScheduler:
         follow_up_date: Optional[str],
         follow_up_department: Optional[str],
         source_text: Optional[str],
-        language: Literal["English", "Hindi"] = "English",
-        timing_option: str = DEFAULT_TIMING_OPTION,
-    ) -> ReminderRecord:
-        """Validate inputs, persist pending reminder, and schedule APScheduler job."""
+        language: Literal["English", "Hindi"],
+    ) -> tuple[str, date, datetime, Optional[str]]:
+        """Validate consent, phone, and source-verified follow-up date."""
         if not consent_given:
             raise ValueError("Explicit patient consent is required before scheduling a WhatsApp reminder.")
 
@@ -524,13 +523,36 @@ class FollowUpReminderScheduler:
         if appt_date < now_ist.date():
             raise ValueError("Cannot schedule a reminder for an appointment date in the past.")
 
+        dept = follow_up_department.strip() if follow_up_department and follow_up_department.strip() else None
+        return phone_e164, appt_date, now_ist, dept
+
+    def schedule_reminder(
+        self,
+        *,
+        raw_phone: str,
+        consent_given: bool,
+        follow_up_date: Optional[str],
+        follow_up_department: Optional[str],
+        source_text: Optional[str],
+        language: Literal["English", "Hindi"] = "English",
+        timing_option: str = DEFAULT_TIMING_OPTION,
+    ) -> ReminderRecord:
+        """Validate inputs, persist pending reminder, and schedule APScheduler job."""
+        phone_e164, appt_date, now_ist, dept = self._validate_reminder_inputs(
+            raw_phone=raw_phone,
+            consent_given=consent_given,
+            follow_up_date=follow_up_date,
+            follow_up_department=follow_up_department,
+            source_text=source_text,
+            language=language,
+        )
+
         scheduled_at = compute_scheduled_datetime(appt_date, timing_option)
         if scheduled_at <= now_ist:
             raise ValueError(
                 f"Selected reminder time ({scheduled_at.strftime('%d %b %Y %I:%M %p IST')}) is in the past."
             )
 
-        dept = follow_up_department.strip() if follow_up_department and follow_up_department.strip() else None
         record = self.repo.create_pending(
             phone_e164=phone_e164,
             appointment_date=appt_date.isoformat(),
@@ -583,6 +605,35 @@ class FollowUpReminderScheduler:
             now_iso=now_ist.isoformat(),
         )
 
+    def send_immediate_reminder(
+        self,
+        *,
+        raw_phone: str,
+        consent_given: bool,
+        follow_up_date: Optional[str],
+        follow_up_department: Optional[str],
+        source_text: Optional[str],
+        language: Literal["English", "Hindi"] = "English",
+    ) -> Optional[ReminderRecord]:
+        """Validate inputs, persist a reminder record, and send via WhatsApp immediately."""
+        phone_e164, appt_date, now_ist, dept = self._validate_reminder_inputs(
+            raw_phone=raw_phone,
+            consent_given=consent_given,
+            follow_up_date=follow_up_date,
+            follow_up_department=follow_up_department,
+            source_text=source_text,
+            language=language,
+        )
+        record = self.repo.create_pending(
+            phone_e164=phone_e164,
+            appointment_date=appt_date.isoformat(),
+            scheduled_at=now_ist.isoformat(),
+            language=language,
+            department=dept,
+            created_at=now_ist.isoformat(),
+        )
+        return self.execute_reminder(record.id)
+
     def schedule_reminders_for_patient(
         self,
         *,
@@ -591,13 +642,29 @@ class FollowUpReminderScheduler:
         follow_up_department: Optional[str],
         source_text: Optional[str],
         language: Literal["English", "Hindi"] = "English",
+        send_immediately: bool = False,
     ) -> tuple[list[ReminderRecord], list[str]]:
-        """Schedule all configured reminder timings for a saved patient if follow-up date is valid.
+        """Schedule configured reminder timings (and optionally send immediately) for a saved patient.
 
         Returns (scheduled_records, notes) where notes explains any skipped/duplicate timings.
         """
         scheduled: list[ReminderRecord] = []
         notes: list[str] = []
+
+        if send_immediately:
+            try:
+                imm_rec = self.send_immediate_reminder(
+                    raw_phone=patient.phone_e164,
+                    consent_given=patient.consent_given,
+                    follow_up_date=follow_up_date,
+                    follow_up_department=follow_up_department,
+                    source_text=source_text,
+                    language=language,
+                )
+                if imm_rec is not None:
+                    scheduled.append(imm_rec)
+            except ValueError as exc:
+                notes.append(f"Immediate: {exc}")
 
         for timing in patient.reminder_timings:
             try:
@@ -617,7 +684,6 @@ class FollowUpReminderScheduler:
         return scheduled, notes
 
     def _build_twilio_client(self) -> tuple[Any, str, str, Optional[str]]:
-        load_dotenv(override=True)
         account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
         auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
         wa_from = os.getenv("TWILIO_WHATSAPP_FROM", "")
