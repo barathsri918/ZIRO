@@ -335,3 +335,43 @@ def test_single_call_analyze_strips_unverified_and_calls_llm_once():
     assert [m.name for m in res.explanation.medicine_purposes] == ["Tab Azithromycin"]
     assert res.diet_red_flags.red_flags_from_document == ["Fever persists beyond 3 days"]
     assert res.diet_red_flags.red_flags_general == ["Severe chest pain"]
+
+
+def test_gemini_structured_caller_and_retry_failure():
+    from unittest.mock import MagicMock, patch
+    import pytest
+    from agent._llm import LLMCallError, call_llm_structured
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = MagicMock(
+        text='{"diagnosis": "Viral Fever", "procedures": null, "allergies": null, "medicines": null, "follow_up_date": null, "follow_up_department": null, "warning_signs_in_document": null}'
+    )
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash"}):
+        with patch("agent._llm.genai.Client", return_value=mock_client):
+            doc = call_llm_structured(
+                system_instruction="Extract",
+                user_prompt="Text",
+                schema=Document,
+            )
+    assert doc.diagnosis == "Viral Fever"
+
+    # Malformed JSON retries once and raises LLMCallError cleanly.
+    mock_client.models.generate_content.reset_mock()
+    mock_client.models.generate_content.return_value = MagicMock(text="not-json")
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-2.5-flash"}):
+        with patch("agent._llm.genai.Client", return_value=mock_client):
+            with pytest.raises(LLMCallError):
+                call_llm_structured(
+                    system_instruction="Extract",
+                    user_prompt="Text",
+                    schema=Document,
+                )
+    assert mock_client.models.generate_content.call_count == 2
+
+
+def test_missing_meal_instruction_explicitly_displayed_in_pdf():
+    from agent.render_pdf import _format_item_line
+    from agent.schedule import ScheduleItem
+
+    item = ScheduleItem(name="Tab Paracetamol", dose="500 mg", meal_condition=None, status="verified")
+    assert "Not specified in discharge summary" in _format_item_line(item)

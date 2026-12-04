@@ -2,16 +2,16 @@
 
 > **Disclaimer:** Informational only. Does not replace your doctor's or pharmacist's advice.
 
-A safety-first clinical discharge assistant built with Python, Streamlit, `pdfplumber`, Pydantic v2, Groq (`groq` SDK), and ReportLab.
+A safety-first clinical discharge assistant built with Python, Streamlit, `pdfplumber`, Pydantic v2, Google Gemini (`google-genai` SDK), and ReportLab.
 
 ---
 
 ## What It Does
 - **In-memory ingestion:** Extracts text from uploaded PDFs (`pdfplumber`) or pasted text, halting immediately if the document is scanned, image-only, or unreadable (`< 200` chars or `< 50%` alphanumeric).
-- **Verbatim structured extraction:** Uses Groq (`temperature=0`, strict `json_schema` from `Document`) to extract diagnosis, procedures, allergies, medications (with exact `source_quote`), follow-up details, and document warning signs without guessing.
-- **Deterministic safety validation & scheduling:** Pure Python verifies `source_quote` against the source text, parses clinical abbreviations (`OD`, `BD`, `TDS`, `QID`, `HS`, `SOS`/`PRN`, `1-0-1`, `AC`/`PC`), detects direct and class-based allergies, flags duplicate/conflicting entries, and builds a slot-based schedule (`Morning`, `Afternoon`, `Night`, `Flexible`, `As Needed`, `Unclear`).
-- **Plain-language explanation & diet guidance:** Rewrites validated diagnosis and medicine purposes at a ~class-6 reading level in **English** or **Hindi**, generates allergy-aware diet dos/don'ts (`General guidance`), and keeps document red flags strictly separate from generic condition guidance.
-- **Care Card PDF & Follow-up Reminder:** Generates a downloadable Devanagari-capable ReportLab PDF and a template-based WhatsApp/SMS follow-up reminder.
+- **Single-call structured extraction, explanation & diet:** Uses Google Gemini (`temperature=0`, `response_schema=CombinedLLMOutput`) in `agent/analyze.py` to extract diagnosis, procedures, allergies, medications (with exact `source_quote`), plain-language explanation (EN/HI), and diet dos/don'ts without guessing.
+- **Deterministic safety validation & scheduling:** Pure Python (`agent/validate.py`, `agent/schedule.py`) verifies `source_quote` against the source text, parses clinical abbreviations (`OD`, `BD`, `TDS`, `QID`, `HS`, `SOS`/`PRN`, `1-0-1`, `AC`/`PC`), detects direct and class-based allergies, flags duplicate/conflicting entries, and builds a slot-based schedule (`Morning`, `Afternoon`, `Night`, `Flexible`, `As Needed`, `Unclear`).
+- **Source & Extracted Facts Review:** Displays extracted fields and `source_quote`s for patient/caregiver confirmation before downloading or sharing the Care Card.
+- **Care Card PDF, Reminder & Sharing:** Generates a downloadable Devanagari-capable ReportLab PDF (`agent/render_pdf.py`), a template-based follow-up reminder (`agent/reminder.py`), and temporary access-controlled WhatsApp/SMS PDF sharing (`agent/share.py`).
 
 ---
 
@@ -24,20 +24,16 @@ A safety-first clinical discharge assistant built with Python, Streamlit, `pdfpl
 [1. agent/ingest.py] ──(unreadable / scanned)──► STOP & ask for clearer doc
         │ (ok)
         ▼
-[2. agent/extract.py]  (Groq Call 1: temp=0, Document schema, verbatim + source_quote)
+[2. agent/analyze.py] (1 Gemini Call via agent/_llm.py: temp=0, CombinedLLMOutput schema)
+        │
+        ├──► [3. agent/validate.py] (Pure Python: source_quote check, freq/meal parser, allergy & conflict checks)
+        ├──► [4. agent/schedule.py] (Pure Python: Morning / Afternoon / Night / Flexible / As-needed / Unclear)
+        └──► [5. agent/reminder.py] (Pure Python template: WhatsApp/SMS follow-up)
         │
         ▼
-[3. agent/validate.py] (Pure Python: source_quote check, freq/meal parser, allergy & conflict checks)
-        │
-        ▼
-[4. agent/schedule.py] (Pure Python: Morning / Afternoon / Night / Flexible / As-needed / Unclear)
-        │
-        ├──► [5. agent/explain.py]  (Groq Call 2: temp=0, validated fields only, EN/HI)
-        ├──► [6. agent/diet.py]     (Groq Call 3: temp=0, diet dos/don'ts + separated red flags)
-        └──► [7. agent/reminder.py] (Pure Python template: WhatsApp/SMS follow-up)
-        │
-        ▼
-[app.py (Streamlit UI)] ──► [agent/render_pdf.py (ReportLab + NotoSansDevanagari)]
+[app.py (Streamlit UI + Facts Review)]
+        ├──► [agent/render_pdf.py (ReportLab + NotoSansDevanagari)]
+        └──► [agent/share.py (In-memory temp token server + Twilio WhatsApp/SMS)]
 ```
 
 ---
@@ -61,8 +57,8 @@ When a medication is missing its `dose` or has a `null`/unparseable `frequency_a
 
 ## Environment Variables
 Set these in your shell or a local `.env` file (never commit `.env`):
-- `GROQ_API_KEY`: Your Groq API key.
-- `GROQ_MODEL`: The Groq model ID to use (e.g., `openai/gpt-oss-120b`). Never hardcoded in source.
+- `GEMINI_API_KEY`: Your Google Gemini API key.
+- `GEMINI_MODEL`: The Gemini model ID to use (defaults to `gemini-2.5-flash` if unset). Never hardcoded in source.
 
 ---
 
@@ -99,7 +95,7 @@ python -m pytest -v
 
 ## Deployment (Streamlit Cloud / Hugging Face Spaces)
 1. Push the repository (including `assets/fonts/NotoSansDevanagari-Regular.ttf` and `requirements.txt`).
-2. **Streamlit Cloud:** Select `app.py` as the entrypoint and add `GROQ_API_KEY` and `GROQ_MODEL` (plus Twilio & `PUBLIC_BASE_URL` if sharing PDFs) in **App Settings → Secrets**.
+2. **Streamlit Cloud:** Select `app.py` as the entrypoint and add `GEMINI_API_KEY` and `GEMINI_MODEL` (plus Twilio & `PUBLIC_BASE_URL` if sharing PDFs) in **App Settings → Secrets**.
 3. **Hugging Face Spaces:** Create a **Streamlit** Space, upload the repo, and set the secrets in **Settings → Variables and secrets**.
 
 ---

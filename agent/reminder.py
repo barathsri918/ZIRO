@@ -47,6 +47,7 @@ def generate_follow_up_reminder(
     follow_up_date: Optional[str],
     follow_up_department: Optional[str],
     language: Literal["English", "Hindi"] = "English",
+    source_text: Optional[str] = None,
 ) -> ReminderResult:
     """Generate a short WhatsApp/SMS reminder, or return nothing with a clear reason."""
     if not follow_up_date or not follow_up_date.strip():
@@ -55,6 +56,16 @@ def generate_follow_up_reminder(
             reminder_text=None,
             reason="No follow-up date was stated in the discharge summary.",
         )
+
+    if source_text is not None:
+        norm_date = re.sub(r"\s+", " ", follow_up_date).strip().casefold()
+        norm_src = re.sub(r"\s+", " ", source_text).strip().casefold()
+        if norm_date not in norm_src:
+            return ReminderResult(
+                generated=False,
+                reminder_text=None,
+                reason="Follow-up date could not be verified verbatim in the discharge summary.",
+            )
 
     formatted_date = _format_date_clearly(follow_up_date)
     dept = follow_up_department.strip() if follow_up_department and follow_up_department.strip() else None

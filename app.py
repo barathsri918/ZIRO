@@ -1,106 +1,383 @@
-"""Streamlit UI for Discharge Summary Explainer, Diet Planner, and Care Card Sharing."""
+"""Streamlit UI for Discharge Summary Explainer and Diet Planner."""
 
 import os
+from dotenv import load_dotenv
 import streamlit as st
+
+load_dotenv()
 
 from agent._llm import LLMCallError
 from agent.analyze import analyze_discharge_summary
 from agent.ingest import ingest_document
-from agent.reminder import generate_follow_up_reminder
+from agent.reminder import generate_follow_up_reminder, parse_appointment_date
+from agent.reminder_scheduler import (
+    DEFAULT_PATIENT_REMINDER_TIMINGS,
+    DEFAULT_REMINDER_DB_PATH,
+    FollowUpReminderScheduler,
+    PatientContact,
+    REMINDER_TIMING_OPTIONS,
+)
 from agent.render_pdf import DISCLAIMER_TEXT, render_care_card_pdf
 from agent.schedule import ScheduleItem
-from agent.share import ensure_share_server_running, share_care_card
 
-st.set_page_config(page_title="Discharge Summary Care Card", layout="centered")
+# ---------------------------------------------------------
+# APPLICATION CONFIGURATION
+# ---------------------------------------------------------
+
+st.set_page_config(
+    page_title="Discharge Summary Care Card",
+    layout="centered",
+)
+
 st.title("Discharge Summary Explainer & Diet Planner")
 st.caption(DISCLAIMER_TEXT)
 
 
+# ---------------------------------------------------------
+# BACKGROUND SERVICES
+# ---------------------------------------------------------
+
 @st.cache_resource
-def _start_share_server() -> bool:
-    port = int(os.getenv("SHARE_SERVER_PORT", "8000"))
-    return ensure_share_server_running(port=port)
+def _get_reminder_scheduler(_version: int = 2) -> FollowUpReminderScheduler:
+    """Create and start the reminder scheduler once."""
+    db_path = os.getenv(
+        "REMINDER_DB_PATH",
+        DEFAULT_REMINDER_DB_PATH,
+    )
+    scheduler = FollowUpReminderScheduler(db_path=db_path)
+    scheduler.start()
+    return scheduler
 
 
-_start_share_server()
+_reminder_scheduler = _get_reminder_scheduler()
+if not hasattr(_reminder_scheduler, "send_test_whatsapp_now"):
+    _get_reminder_scheduler.clear()
+    _reminder_scheduler = _get_reminder_scheduler()
 
+
+def _auto_schedule_for_saved_patient(
+    patient: PatientContact,
+    care_result: dict,
+) -> tuple[list, list[str]]:
+    """Automatically schedule WhatsApp reminders when a follow-up date is present."""
+    doc_obj = care_result["doc"]
+    appt_date = parse_appointment_date(doc_obj.follow_up_date)
+    if appt_date is None:
+        return [], []
+    return _reminder_scheduler.schedule_reminders_for_patient(
+        patient=patient,
+        follow_up_date=doc_obj.follow_up_date,
+        follow_up_department=doc_obj.follow_up_department,
+        source_text=care_result.get("source_text"),
+        language=care_result.get("language", "English"),
+    )
+
+
+# ---------------------------------------------------------
+# MEDICATION DISPLAY HELPER
+# ---------------------------------------------------------
 
 def _format_med_line(item: ScheduleItem) -> str:
     parts = [f"**{item.name}**"]
+
     if item.dose:
         parts.append(item.dose)
+
     if item.route:
         parts.append(f"({item.route})")
-    if item.meal_condition:
-        parts.append(f"— *{item.meal_condition}*")
+
+    meal_text = (
+        item.meal_condition
+        if item.meal_condition
+        else "Not specified in discharge summary"
+    )
+
+    parts.append(f"— *{meal_text}*")
+
     if item.stated_times:
-        parts.append(f"[at {', '.join(item.stated_times)}]")
+        parts.append(
+            f"[at {', '.join(item.stated_times)}]"
+        )
+
     if item.note:
         parts.append(f"({item.note})")
+
     if item.pharmacist_flag:
         parts.append(f"⚠️ *{item.pharmacist_flag}*")
+
     if item.duration:
         parts.append(f"for {item.duration}")
+
     return " ".join(parts)
 
 
+# ---------------------------------------------------------
+# SIDEBAR SETTINGS
+# ---------------------------------------------------------
+
 with st.sidebar:
-    language = st.selectbox("Output Language", ["English", "Hindi"])
+    language = st.selectbox(
+        "Output Language",
+        ["English", "Hindi"],
+    )
+
     dietary_habits = st.text_input(
         "Dietary Habits (optional)",
         placeholder="e.g., Vegetarian, diabetic-friendly home cooking",
     )
+
     allergies_input = st.text_input(
         "Additional Allergies (comma-separated, optional)",
         placeholder="e.g., Penicillin, Peanuts",
     )
 
-input_mode = st.radio("Input Method", ["Upload PDF", "Paste Text"], horizontal=True)
+
+# ---------------------------------------------------------
+# PATIENT DETAILS (AUTOMATED WHATSAPP REMINDERS)
+# ---------------------------------------------------------
+
+if "saved_patient" not in st.session_state:
+    st.session_state["saved_patient"] = _reminder_scheduler.repo.get_latest_patient_contact()
+
+saved_patient: PatientContact | None = st.session_state.get("saved_patient")
+
+st.subheader("Patient Details")
+st.caption(
+    "Save the patient's name and WhatsApp number. If the Discharge Summary contains a follow-up date, "
+    "automated WhatsApp reminders will be scheduled to the saved number."
+)
+
+col_name, col_phone = st.columns(2)
+with col_name:
+    patient_name_input = st.text_input(
+        "Patient Name",
+        value=saved_patient.patient_name if saved_patient else "",
+        placeholder="e.g., Ramesh Kumar",
+        key="patient_name_input",
+    )
+
+with col_phone:
+    patient_phone_input = st.text_input(
+        "Mobile Number (with country code)",
+        value=saved_patient.phone_e164 if saved_patient else "",
+        placeholder="+91 98765 43210",
+        key="patient_phone_input",
+        help="Include country code (e.g. +91 98765 43210). 10-digit Indian numbers default to +91.",
+    )
+
+default_timings = (
+    [t for t in saved_patient.reminder_timings if t in REMINDER_TIMING_OPTIONS]
+    if saved_patient
+    else list(DEFAULT_PATIENT_REMINDER_TIMINGS)
+)
+if not default_timings:
+    default_timings = list(DEFAULT_PATIENT_REMINDER_TIMINGS)
+
+selected_timings = st.multiselect(
+    "Automated Reminder Schedule (Asia/Kolkata)",
+    options=list(REMINDER_TIMING_OPTIONS.keys()),
+    default=default_timings,
+    key="patient_reminder_timings",
+    help="Select when to send automated WhatsApp reminders before the follow-up date (e.g., 24 hours before, 6 hours before).",
+)
+
+patient_consent_input = st.checkbox(
+    "I confirm the patient has given explicit consent to save their details and receive automated WhatsApp follow-up reminders.",
+    value=saved_patient.consent_given if saved_patient else False,
+    key="patient_consent_input",
+)
+
+if st.button("Save Patient Details", key="save_patient_details_btn"):
+    if not selected_timings:
+        st.warning("Please select at least one reminder timing (e.g., 24 hours before, 6 hours before).")
+    else:
+        try:
+            saved_patient = _reminder_scheduler.save_patient_details(
+                patient_name=patient_name_input,
+                raw_phone=patient_phone_input,
+                reminder_timings=selected_timings,
+                consent_given=patient_consent_input,
+            )
+            st.session_state["saved_patient"] = saved_patient
+            st.success(
+                f"Saved patient details for **{saved_patient.patient_name}** (`{saved_patient.phone_e164}`)."
+            )
+            existing_result = st.session_state.get("care_card_result")
+            if existing_result:
+                scheduled_recs, notes = _auto_schedule_for_saved_patient(saved_patient, existing_result)
+                st.session_state["auto_schedule_feedback"] = {
+                    "scheduled_count": len(scheduled_recs),
+                    "notes": notes,
+                }
+        except ValueError as exc:
+            st.error(str(exc))
+
+if saved_patient is not None:
+    st.caption(
+        f"Active Saved Patient: **{saved_patient.patient_name}** | "
+        f"Mobile: `{saved_patient.phone_e164}` | "
+        f"Reminders: {', '.join(saved_patient.reminder_timings)}"
+    )
+
+# ---------------------------------------------------------
+# TEMPORARY: TEST WHATSAPP REMINDER NOW
+# ---------------------------------------------------------
+
+with st.expander("Temporary: Send Test WhatsApp Reminder Now", expanded=True):
+    test_wa_phone = st.text_input(
+        "WhatsApp Number to Test (with country code)",
+        value=saved_patient.phone_e164 if saved_patient else "",
+        placeholder="+91 98765 43210",
+        key="temp_test_wa_phone",
+        help="Sends an immediate test WhatsApp reminder using your Twilio configuration.",
+    )
+    if st.button("Send Test WhatsApp Message Now", key="temp_send_test_wa_btn"):
+        existing_res = st.session_state.get("care_card_result")
+        test_date = existing_res["doc"].follow_up_date if existing_res else None
+        test_dept = existing_res["doc"].follow_up_department if existing_res else None
+        test_lang = existing_res.get("language", language) if existing_res else language
+        try:
+            with st.spinner("Sending test WhatsApp message..."):
+                sid, status, sent_text = _reminder_scheduler.send_test_whatsapp_now(
+                    raw_phone=test_wa_phone,
+                    follow_up_date=test_date,
+                    follow_up_department=test_dept,
+                    language=test_lang,
+                )
+            st.success(
+                f"Test WhatsApp sent! SID: `{sid}` | Status: `{status}`"
+            )
+            st.code(sent_text, language=None)
+        except ValueError as exc:
+            st.error(f"Failed to send test WhatsApp: {exc}")
+
+st.divider()
+
+
+# ---------------------------------------------------------
+# DOCUMENT INPUT
+# ---------------------------------------------------------
+
+st.subheader("1. Upload or Paste Discharge Summary")
+
+input_mode = st.radio(
+    "Input Method",
+    ["Upload PDF", "Paste Text"],
+    horizontal=True,
+)
+
 uploaded_pdf = None
 pasted_text = ""
 
 if input_mode == "Upload PDF":
-    uploaded_pdf = st.file_uploader("Upload Discharge Summary (PDF)", type=["pdf"])
+
+    uploaded_pdf = st.file_uploader(
+        "Upload Discharge Summary (PDF)",
+        type=["pdf"],
+    )
+
 else:
+
     pasted_text = st.text_area(
         "Paste Discharge Summary Text",
         height=180,
         placeholder="Paste the discharge summary text here...",
     )
 
+
+# ---------------------------------------------------------
+# GENERATE CARE CARD
+# ---------------------------------------------------------
+
 if st.button("Generate Care Card", type="primary"):
-    pdf_bytes = uploaded_pdf.getvalue() if uploaded_pdf is not None else None
+
+    if input_mode == "Upload PDF" and uploaded_pdf is None:
+        st.warning(
+            "Please upload a text-based PDF file before generating a Care Card."
+        )
+        st.stop()
+
+    if input_mode == "Paste Text" and not pasted_text.strip():
+        st.warning(
+            "Please paste your discharge summary text before generating a Care Card."
+        )
+        st.stop()
+
+    pdf_bytes = (
+        uploaded_pdf.getvalue()
+        if uploaded_pdf is not None
+        else None
+    )
+
     ingest_res = ingest_document(
         pdf_bytes=pdf_bytes,
-        pasted_text=pasted_text if input_mode == "Paste Text" else None,
+        pasted_text=(
+            pasted_text
+            if input_mode == "Paste Text"
+            else None
+        ),
     )
 
     if ingest_res.status == "scanned_or_unreadable":
-        st.error(ingest_res.message or "Document is unreadable. Please provide a clearer document.")
+
+        st.error(
+            ingest_res.message
+            or (
+                "This document could not be read safely. "
+                "Please upload a clearer text-based PDF or paste the text."
+            )
+        )
+
         st.stop()
 
-    extra_allergies = [a.strip() for a in allergies_input.split(",") if a.strip()]
+    extra_allergies = [
+        allergy.strip()
+        for allergy in allergies_input.split(",")
+        if allergy.strip()
+    ]
 
     try:
-        with st.spinner("Analyzing discharge summary and generating care card..."):
+
+        with st.spinner(
+            "Analyzing discharge summary and generating care card..."
+        ):
+
             analysis = analyze_discharge_summary(
                 ingest_res.text,
                 language=language,
                 dietary_habits=dietary_habits,
                 extra_allergies=extra_allergies,
             )
-    except LLMCallError as exc:
-        st.error(f"Could not complete analysis safely: {exc}")
+
+            pdf_out = render_care_card_pdf(
+                doc=analysis.doc,
+                validation=analysis.validation,
+                schedule=analysis.schedule,
+                explanation=analysis.explanation,
+                diet_red_flags=analysis.diet_red_flags,
+            )
+
+    except LLMCallError:
+
+        st.error(
+            "Could not safely analyze this discharge summary right now "
+            "(AI service error or invalid response). "
+            "No partial results were guessed. Please try again in a moment."
+        )
+
         st.stop()
 
-    pdf_out = render_care_card_pdf(
-        doc=analysis.doc,
-        validation=analysis.validation,
-        schedule=analysis.schedule,
-        explanation=analysis.explanation,
-        diet_red_flags=analysis.diet_red_flags,
-    )
+    except Exception:
 
+        st.error(
+            "An unexpected error occurred while processing this document. "
+            "Please check your inputs and try again."
+        )
+
+        st.stop()
+
+    # Reset confirmation checkboxes whenever a new Care Card is generated.
+    st.session_state["facts_reviewed_confirm"] = False
     st.session_state["care_card_result"] = {
         "doc": analysis.doc,
         "validation": analysis.validation,
@@ -109,10 +386,31 @@ if st.button("Generate Care Card", type="primary"):
         "diet_red_flags": analysis.diet_red_flags,
         "language": language,
         "pdf_bytes": pdf_out,
+        "source_text": ingest_res.text,
     }
 
+    active_patient = st.session_state.get("saved_patient")
+    if active_patient is not None:
+        scheduled_recs, notes = _auto_schedule_for_saved_patient(
+            active_patient,
+            st.session_state["care_card_result"],
+        )
+        st.session_state["auto_schedule_feedback"] = {
+            "scheduled_count": len(scheduled_recs),
+            "notes": notes,
+        }
+    else:
+        st.session_state.pop("auto_schedule_feedback", None)
+
+
+# ---------------------------------------------------------
+# DISPLAY GENERATED RESULTS
+# ---------------------------------------------------------
+
 result = st.session_state.get("care_card_result")
+
 if result:
+
     doc = result["doc"]
     validation = result["validation"]
     schedule = result["schedule"]
@@ -121,147 +419,409 @@ if result:
     card_lang = result["language"]
     pdf_out = result["pdf_bytes"]
 
-    # 1. Allergy warning banner first (hard red).
+    # -----------------------------------------------------
+    # ALLERGY AND VALIDATION WARNINGS
+    # -----------------------------------------------------
+
     for warning in validation.allergy_warnings:
         st.error(warning.message)
 
-    # Conflict warnings.
     for conflict in validation.conflicts:
         st.warning(conflict.message)
 
-    # 2. Plain-language diagnosis & medicine purposes.
-    st.subheader("Plain-Language Summary")
-    st.write(explanation.diagnosis_plain)
-    if explanation.medicine_purposes:
-        with st.expander("What Each Medicine Is For", expanded=True):
-            for mp in explanation.medicine_purposes:
-                st.markdown(f"- **{mp.name}**: {mp.purpose}")
+    # -----------------------------------------------------
+    # SOURCE AND EXTRACTED FACT REVIEW
+    # -----------------------------------------------------
 
-    # 3. Morning / Afternoon / Night schedule.
-    st.subheader("Daily Medication Schedule")
+    st.subheader("2. Source & Extracted Facts Review")
+
+    with st.expander(
+        "Review Extracted Facts & Source Quotes",
+        expanded=True,
+    ):
+
+        st.markdown(
+            f"- **Diagnosis:** "
+            f"{doc.diagnosis or 'Not specified in discharge summary'}"
+        )
+
+        st.markdown(
+            f"- **Procedures:** "
+            f"{', '.join(doc.procedures) if doc.procedures else 'Not specified in discharge summary'}"
+        )
+
+        st.markdown(
+            f"- **Allergies:** "
+            f"{', '.join(doc.allergies) if doc.allergies else 'Not specified in discharge summary'}"
+        )
+
+        st.markdown(
+            f"- **Follow-Up Date:** "
+            f"{doc.follow_up_date or 'No follow-up date found in document'} | "
+            f"**Department:** "
+            f"{doc.follow_up_department or 'Not specified in discharge summary'}"
+        )
+
+        if validation.validated_medicines:
+
+            st.markdown("**Extracted Medicines & Source Quotes:**")
+
+            for vm in validation.validated_medicines:
+
+                med = vm.medicine
+
+                meal_display = (
+                    vm.meal_condition
+                    or med.meal_timing
+                    or "Not specified in discharge summary"
+                )
+
+                st.markdown(
+                    f"- **{med.name}** | "
+                    f"Dose: `{med.dose or 'Missing'}` | "
+                    f"Freq: `{med.frequency_as_written or 'Missing'}` | "
+                    f"Meal: `{meal_display}` | "
+                    f"Duration: `{med.duration or 'Not specified'}` | "
+                    f"Status: `{vm.status}`\n"
+                    f"  - Source quote: `\"{med.source_quote}\"`"
+                )
+
+        else:
+
+            st.caption(
+                "No medications extracted from the document."
+            )
+
+        if schedule.unclear:
+
+            st.warning(
+                f"Unclear medicines ({len(schedule.unclear)}): "
+                + ", ".join(
+                    item.name for item in schedule.unclear
+                )
+                + " — confirm with your doctor or pharmacist."
+            )
+
+        if schedule.unverified:
+
+            st.warning(
+                f"Unverified medicines excluded "
+                f"({len(schedule.unverified)}): "
+                + ", ".join(
+                    item.name for item in schedule.unverified
+                )
+            )
+
+    facts_confirmed = st.checkbox(
+        (
+            "I have reviewed the Source & Extracted Facts Review above "
+            "and confirm they match the discharge document."
+        ),
+        key="facts_reviewed_confirm",
+    )
+
+    # -----------------------------------------------------
+    # CARE PLAN AND MEDICATION SCHEDULE
+    # -----------------------------------------------------
+
+    st.subheader("3. Care Plan & Medication Schedule")
+
+    st.markdown("**Plain-Language Summary**")
+
+    st.write(explanation.diagnosis_plain)
+
+    if explanation.medicine_purposes:
+
+        with st.expander(
+            "What Each Medicine Is For",
+            expanded=True,
+        ):
+
+            for mp in explanation.medicine_purposes:
+
+                st.markdown(
+                    f"- **{mp.name}**: {mp.purpose}"
+                )
+
     col1, col2, col3 = st.columns(3)
+
     with col1:
+
         st.markdown("### Morning")
+
         if schedule.morning:
+
             for item in schedule.morning:
-                st.markdown(f"- {_format_med_line(item)}")
+                st.markdown(
+                    f"- {_format_med_line(item)}"
+                )
+
         else:
+
             st.caption("None")
+
     with col2:
+
         st.markdown("### Afternoon")
+
         if schedule.afternoon:
+
             for item in schedule.afternoon:
-                st.markdown(f"- {_format_med_line(item)}")
+                st.markdown(
+                    f"- {_format_med_line(item)}"
+                )
+
         else:
+
             st.caption("None")
+
     with col3:
+
         st.markdown("### Night")
+
         if schedule.night:
+
             for item in schedule.night:
-                st.markdown(f"- {_format_med_line(item)}")
+                st.markdown(
+                    f"- {_format_med_line(item)}"
+                )
+
         else:
+
             st.caption("None")
 
     if schedule.flexible:
+
         st.markdown("#### Flexible / Other Scheduled")
+
         for item in schedule.flexible:
-            st.markdown(f"- {_format_med_line(item)}")
+            st.markdown(
+                f"- {_format_med_line(item)}"
+            )
 
     if schedule.as_needed:
-        st.markdown("#### As Needed (SOS / PRN)")
-        for item in schedule.as_needed:
-            st.markdown(f"- {_format_med_line(item)}")
 
-    # 4. Unclear (yellow) / Unverified.
+        st.markdown("#### As Needed (SOS / PRN)")
+
+        for item in schedule.as_needed:
+            st.markdown(
+                f"- {_format_med_line(item)}"
+            )
+
     if schedule.unclear:
-        st.subheader("Unclear — Confirm With Your Doctor or Pharmacist")
+
+        st.markdown(
+            "#### Unclear — Confirm With Your Doctor or Pharmacist"
+        )
+
         for item in schedule.unclear:
-            st.warning(f"{_format_med_line(item)} — {item.status}")
+
+            st.warning(
+                f"{_format_med_line(item)} — {item.status}"
+            )
 
     if schedule.unverified:
-        st.subheader("Unverified Entries (Excluded from Schedule)")
+
+        st.markdown(
+            "#### Unverified Entries (Excluded from Schedule)"
+        )
+
         for item in schedule.unverified:
-            st.warning(f"**{item.name}** — could not be verified in the source document.")
 
-    # 5. Diet dos/don'ts.
-    st.subheader(f"Diet Guidance ({diet_red_flags.diet_label})")
+            st.warning(
+                f"**{item.name}** — "
+                "could not be verified in the source document."
+            )
+
+    # -----------------------------------------------------
+    # DIET GUIDANCE
+    # -----------------------------------------------------
+
+    st.subheader(
+        f"Diet Guidance ({diet_red_flags.diet_label})"
+    )
+
     d_col1, d_col2 = st.columns(2)
-    with d_col1:
-        st.markdown("**Do:**")
-        for d in diet_red_flags.dos:
-            st.markdown(f"- {d}")
-    with d_col2:
-        st.markdown("**Avoid (Don't):**")
-        for d in diet_red_flags.donts:
-            st.markdown(f"- {d}")
 
-    # 6. Red flags (strictly separated).
-    st.subheader("Warning Signs / Red Flags (From Your Document)")
+    with d_col1:
+
+        st.markdown("**Do:**")
+
+        for item in diet_red_flags.dos:
+            st.markdown(f"- {item}")
+
+    with d_col2:
+
+        st.markdown("**Avoid (Don't):**")
+
+        for item in diet_red_flags.donts:
+            st.markdown(f"- {item}")
+
+    # -----------------------------------------------------
+    # WARNING SIGNS
+    # -----------------------------------------------------
+
+    st.subheader(
+        "Warning Signs / Red Flags (From Your Document)"
+    )
+
     if diet_red_flags.red_flags_from_document:
-        st.error("\n".join(f"- {rf}" for rf in diet_red_flags.red_flags_from_document))
+
+        st.error(
+            "\n".join(
+                f"- {item}"
+                for item in diet_red_flags.red_flags_from_document
+            )
+        )
+
     else:
-        st.caption("None explicitly listed in your document.")
+
+        st.caption(
+            "None explicitly listed in your document."
+        )
 
     if diet_red_flags.red_flags_general:
-        st.markdown(f"#### {diet_red_flags.red_flags_general_heading}")
-        for rf in diet_red_flags.red_flags_general:
-            st.markdown(f"- {rf}")
 
-    # 7. Follow-up date & department + WhatsApp/SMS reminder.
+        st.markdown(
+            f"#### {diet_red_flags.red_flags_general_heading}"
+        )
+
+        for item in diet_red_flags.red_flags_general:
+            st.markdown(f"- {item}")
+
+    # -----------------------------------------------------
+    # FOLLOW-UP INFORMATION
+    # -----------------------------------------------------
+
+    st.subheader("Follow-Up")
+
     if doc.follow_up_date or doc.follow_up_department:
-        st.subheader("Follow-Up")
+
         st.info(
-            f"Date: {doc.follow_up_date or 'Not specified'} | "
-            f"Department: {doc.follow_up_department or 'Not specified'}"
+            f"Date: "
+            f"{doc.follow_up_date or 'No follow-up date was found in the document'} | "
+            f"Department: "
+            f"{doc.follow_up_department or 'Not specified in discharge summary'}"
+        )
+
+    else:
+
+        st.info(
+            "No follow-up date or department was found in the discharge summary."
         )
 
     reminder = generate_follow_up_reminder(
         follow_up_date=doc.follow_up_date,
         follow_up_department=doc.follow_up_department,
         language=card_lang,
+        source_text=result.get("source_text"),
     )
-    if reminder.generated and reminder.reminder_text:
-        st.text_area("WhatsApp / SMS Follow-Up Reminder", value=reminder.reminder_text, height=80)
-    elif reminder.reason:
-        st.caption(f"Follow-up reminder not generated: {reminder.reason}")
 
-    # 8. Disclaimer + PDF download.
     st.caption(DISCLAIMER_TEXT)
-    st.download_button(
-        label="Download Care Card PDF",
-        data=pdf_out,
-        file_name="discharge_care_card.pdf",
-        mime="application/pdf",
-    )
 
-    # 9. Share Generated Care Card with Patient (WhatsApp / SMS).
-    st.divider()
-    st.subheader("Share Generated Care Card with Patient")
-    share_phone = st.text_input(
-        "Patient Mobile Number (with country code)",
-        placeholder="+91 98765 43210",
-        key="share_patient_phone",
-    )
-    share_channel = st.radio("Share via", ["WhatsApp", "SMS"], horizontal=True, key="share_channel")
-    share_consent = st.checkbox(
-        "I confirm the patient has given explicit consent to receive their discharge care card PDF via WhatsApp or SMS.",
-        key="share_consent",
-    )
+    # -----------------------------------------------------
+    # DOWNLOAD SECTION
+    # -----------------------------------------------------
 
-    if st.button("Send Care Card"):
-        try:
-            share_res = share_care_card(
-                pdf_bytes=pdf_out,
-                raw_phone=share_phone,
-                channel=share_channel,
-                consent_given=share_consent,
+    st.subheader("4. Download Care Card")
+
+    if not facts_confirmed:
+
+        st.info(
+            "Please review the **Source & Extracted Facts Review** above "
+            "and check the confirmation box to download the Care Card PDF "
+            "or view/copy the follow-up reminder."
+        )
+
+    else:
+
+        # -------------------------------------------------
+        # COPYABLE REMINDER
+        # -------------------------------------------------
+
+        st.markdown(
+            "**Copyable WhatsApp / SMS Follow-Up Reminder**"
+        )
+
+        if reminder.generated and reminder.reminder_text:
+
+            st.code(
+                reminder.reminder_text,
+                language=None,
             )
-            if share_res.success:
-                st.success(
-                    f"Care Card sent via {share_res.channel} | "
-                    f"Twilio SID: {share_res.message_sid} | Status: {share_res.twilio_status}"
+
+        elif reminder.reason:
+
+            st.caption(
+                f"Follow-up reminder not generated: {reminder.reason}"
+            )
+
+        # -------------------------------------------------
+        # PDF DOWNLOAD
+        # -------------------------------------------------
+
+        st.download_button(
+            label="Download Care Card PDF",
+            data=pdf_out,
+            file_name="discharge_care_card.pdf",
+            mime="application/pdf",
+        )
+
+        # -------------------------------------------------
+        # AUTOMATED WHATSAPP REMINDERS FOR SAVED PATIENT
+        # -------------------------------------------------
+
+        verified_appt_date = (
+            parse_appointment_date(doc.follow_up_date)
+            if reminder.generated
+            else None
+        )
+        current_patient: PatientContact | None = st.session_state.get("saved_patient")
+
+        if verified_appt_date is not None and reminder.reminder_text:
+            st.divider()
+            st.subheader("Automated WhatsApp Follow-up Reminders")
+
+            if current_patient is None:
+                st.info(
+                    "Save the patient's name and mobile number in the **Patient Details** section above "
+                    "to automatically schedule WhatsApp reminders for this follow-up date."
                 )
             else:
-                st.error(f"Failed to send Care Card: {share_res.error}")
-        except ValueError as exc:
-            st.error(str(exc))
+                st.caption(
+                    f"Reminders for **{current_patient.patient_name}** (`{current_patient.phone_e164}`) "
+                    f"— Appointment: **{verified_appt_date.strftime('%d %b %Y')}**"
+                )
+
+                feedback = st.session_state.get("auto_schedule_feedback")
+                if feedback:
+                    for note in feedback.get("notes", []):
+                        if "already scheduled" not in note.lower():
+                            st.caption(f"Note ({note})")
+
+                appt_records = _reminder_scheduler.repo.list_for_appointment(
+                    current_patient.phone_e164,
+                    verified_appt_date.isoformat(),
+                )
+                if appt_records:
+                    for rec in appt_records:
+                        st.markdown(
+                            f"- **Scheduled:** `{rec.scheduled_at}` | "
+                            f"**Status:** `{rec.status}`"
+                            + (
+                                f" | **Twilio SID:** `{rec.twilio_message_sid}`"
+                                if rec.twilio_message_sid
+                                else ""
+                            )
+                        )
+                        if rec.failure_reason:
+                            st.error(f"Delivery error: {rec.failure_reason}")
+                        if rec.status == "sent" and st.button(
+                            "Refresh Delivery Status",
+                            key=f"refresh_sched_status_{rec.id}",
+                        ):
+                            with st.spinner("Refreshing delivery status..."):
+                                _reminder_scheduler.refresh_delivery_status(rec.id)
+                            st.rerun()
+                else:
+                    st.caption("No reminders scheduled yet for this follow-up date.")

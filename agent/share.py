@@ -8,6 +8,7 @@ Why this module exists:
   media attachments nor SMS links use local file paths or permanent URLs.
 """
 
+import json
 import os
 import re
 import secrets
@@ -15,6 +16,7 @@ import socket
 import threading
 import time
 from typing import Any, Literal, Optional
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response
@@ -26,13 +28,15 @@ from twilio.rest import Client
 
 _TWILIO_SID_RE = re.compile(r"\b(?:AC|SK|SM|MM)[0-9a-fA-F]{32}\b")
 _PHONE_RE = re.compile(r"\+\d{7,15}\b")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Scrub Twilio SIDs, auth tokens, and phone numbers from error text."""
+    """Scrub ANSI codes, Twilio SIDs, auth tokens, and phone numbers from error text."""
     if not text:
         return ""
-    cleaned = _TWILIO_SID_RE.sub("[REDACTED_SID]", text)
+    cleaned = _ANSI_RE.sub("", text)
+    cleaned = _TWILIO_SID_RE.sub("[REDACTED_SID]", cleaned)
     cleaned = _PHONE_RE.sub("[REDACTED_PHONE]", cleaned)
     for secret in extra_secrets:
         if secret and len(secret) >= 6:
@@ -58,6 +62,86 @@ def validate_phone_e164(raw_phone: str, default_region: str = "IN") -> str:
     return phonenumbers.format_number(parsed, PhoneNumberFormat.E164)
 
 
+def normalize_whatsapp_from(raw_from: str) -> str:
+    """Normalize TWILIO_WHATSAPP_FROM (e.g. 'whatsapp:+1 737 250 8034' -> 'whatsapp:+17372508034')."""
+    val = (raw_from or "").strip()
+    if not val:
+        raise ValueError("TWILIO_WHATSAPP_FROM must be configured (e.g., whatsapp:+14155238886).")
+    if val.lower().startswith("whatsapp:"):
+        val = val[len("whatsapp:") :]
+    compact = re.sub(r"[\s\-()]+", "", val.strip())
+    if not re.fullmatch(r"\+\d{7,15}", compact):
+        raise ValueError(
+            "TWILIO_WHATSAPP_FROM must be a valid E.164 number (e.g., whatsapp:+14155238886)."
+        )
+    return f"whatsapp:{compact}"
+
+
+def format_twilio_error(code: Optional[int], detail: str) -> str:
+    """Map common Twilio WhatsApp/SMS error codes to clear, actionable user messages."""
+    if code == 21654:
+        return (
+            "WhatsApp template required (code 21654 — ContentSid Required): Twilio requires either "
+            "(1) an active 24-hour session (have the patient send your Sandbox 'join <keyword>' "
+            "message to +1 415 523 8886 first), or (2) an approved WhatsApp Content Template "
+            "(set TWILIO_WHATSAPP_TEMPLATE_SID=HX... in .env). You can also use 'Open in WhatsApp (Manual)'."
+        )
+    if code == 63016:
+        return (
+            "WhatsApp template/session error (code 63016): outside the 24-hour customer-service "
+            "window an approved Twilio WhatsApp template (TWILIO_WHATSAPP_TEMPLATE_SID) or an "
+            "active Twilio Sandbox opt-in is required."
+        )
+    if code == 63015:
+        return (
+            "WhatsApp sandbox opt-in required (code 63015): the recipient must first join your "
+            "Twilio WhatsApp Sandbox by sending the join code to the sandbox number."
+        )
+    if code == 63007:
+        return (
+            "WhatsApp sender not found (code 63007): check that TWILIO_WHATSAPP_FROM matches "
+            "your active Twilio WhatsApp sender or Sandbox number."
+        )
+    if code in (63019, 11200):
+        return (
+            f"Media attachment could not be fetched by Twilio (code {code}): ensure "
+            "PUBLIC_BASE_URL is a live public HTTPS tunnel pointing to this app, or uncheck "
+            "'Attach Care Card PDF' to send a text-only WhatsApp message."
+        )
+    if code == 21608:
+        return (
+            "Twilio trial SMS error (code 21608): recipient number must be verified in your Twilio "
+            "trial account."
+        )
+    if code in (21211, 21212):
+        return (
+            f"Invalid phone number (code {code}): verify both recipient number and sender "
+            "number are in E.164 format without spaces (e.g., +919876543210)."
+        )
+    if code == 20003:
+        return (
+            "Twilio authentication failed (code 20003): check TWILIO_ACCOUNT_SID and "
+            "TWILIO_AUTH_TOKEN in your .env or Secrets."
+        )
+    if "trial accounts have limited parameter access" in (detail or "").lower() or (
+        "invalid or disallowed parameters" in (detail or "").lower()
+    ):
+        return (
+            "Twilio Trial restriction: your trial account restricts this WhatsApp parameter or sender number. "
+            "For Twilio Trial WhatsApp, use the Twilio Sandbox number (TWILIO_WHATSAPP_FROM=whatsapp:+14155238886) "
+            "with the recipient joined to the sandbox, or use 'Open in WhatsApp (Manual)' below."
+        )
+    prefix = f"Twilio API error (code {code})" if code is not None else "Twilio API error"
+    return f"{prefix}: {detail}" if detail else prefix
+
+
+def build_whatsapp_me_link(raw_phone: str, message: str) -> str:
+    """Build a zero-config https://wa.me/ click-to-chat URL for manual WhatsApp fallback."""
+    e164 = validate_phone_e164(raw_phone)
+    digits = e164.lstrip("+")
+    return f"https://wa.me/{digits}?text={quote(message or '')}"
+
+
 class TemporaryPDFStore:
     """In-memory, TTL-expiring store for generated Care Card PDF bytes."""
 
@@ -65,10 +149,21 @@ class TemporaryPDFStore:
         self.ttl_seconds = ttl_seconds
         self._items: dict[str, tuple[bytes, float]] = {}
 
-    def _purge_expired(self, now: float) -> None:
+    def _purge_expired(self, now: float) -> int:
         expired = [tok for tok, (_, exp) in self._items.items() if now >= exp]
         for tok in expired:
             self._items.pop(tok, None)
+        return len(expired)
+
+    def cleanup_expired(self, now: Optional[float] = None) -> int:
+        """Explicitly remove expired tokens from memory and return count removed."""
+        ts = now if now is not None else time.time()
+        return self._purge_expired(ts)
+
+    def active_count(self, now: Optional[float] = None) -> int:
+        """Return count of active, unexpired tokens in memory."""
+        self.cleanup_expired(now=now)
+        return len(self._items)
 
     def put(self, pdf_bytes: bytes, now: Optional[float] = None) -> str:
         """Store PDF bytes in memory and return a random access token."""
@@ -151,67 +246,164 @@ class ShareResult(BaseModel):
     error: Optional[str] = None
 
 
+def preview_share_message(
+    *,
+    channel: Literal["WhatsApp", "SMS"],
+    link_placeholder: str = "<temporary-secure-link>",
+    ttl_minutes: int = 15,
+    reminder_text: Optional[str] = None,
+    attach_pdf: bool = True,
+) -> str:
+    """Build the outbound WhatsApp/SMS body (used for both UI preview and sending)."""
+    if channel == "WhatsApp":
+        if attach_pdf:
+            base = "Your hospital discharge care card PDF is attached."
+        else:
+            base = "Your hospital discharge care card summary:"
+    else:
+        base = f"Your discharge care card PDF (expires in {ttl_minutes} min): {link_placeholder}"
+
+    if reminder_text and reminder_text.strip():
+        if channel == "WhatsApp" and not attach_pdf:
+            return reminder_text.strip()
+        return f"{base}\n{reminder_text.strip()}"
+    return base
+
+
 def share_care_card(
     *,
     pdf_bytes: bytes,
     raw_phone: str,
     channel: Literal["WhatsApp", "SMS"],
     consent_given: bool,
+    reminder_text: Optional[str] = None,
     store: Optional[TemporaryPDFStore] = None,
     public_base_url: Optional[str] = None,
     twilio_client: Optional[Any] = None,
+    attach_pdf: bool = True,
 ) -> ShareResult:
-    """Share the exact generated Care Card PDF via Twilio WhatsApp or SMS."""
+    """Share the exact generated Care Card PDF (or text-only WhatsApp summary) via Twilio."""
     if not consent_given:
         raise ValueError("Explicit patient consent is required before sharing the Care Card.")
 
     phone_e164 = validate_phone_e164(raw_phone)
-    if not pdf_bytes:
+    needs_pdf_link = attach_pdf or channel == "SMS"
+    if needs_pdf_link and not pdf_bytes:
         raise ValueError("No generated Care Card PDF available to share.")
 
     load_dotenv()
     base_url = (public_base_url or os.getenv("PUBLIC_BASE_URL", "")).strip().rstrip("/")
-    if not base_url.startswith(("http://", "https://")):
-        raise ValueError(
-            "PUBLIC_BASE_URL (http:// or https://) must be set to expose a temporary download link."
+    if needs_pdf_link and not base_url.startswith(("http://", "https://")):
+        return ShareResult(
+            success=False,
+            channel=channel,
+            recipient_e164=phone_e164,
+            error=(
+                "Messaging link server URL is not configured (set PUBLIC_BASE_URL to an http/https URL). "
+                "You can uncheck 'Attach Care Card PDF' to send a text-only WhatsApp message, or download the PDF."
+            ),
         )
-
-    pdf_store = store or DEFAULT_PDF_STORE
-    token = pdf_store.put(pdf_bytes)
-    temp_url = f"{base_url}/care-card/{token}"
 
     account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
     auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
-    if twilio_client is None:
-        if not account_sid or not auth_token:
-            raise ValueError("TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN must be configured.")
-        client = Client(account_sid, auth_token)
-    else:
-        client = twilio_client
+    if twilio_client is None and (not account_sid or not auth_token):
+        return ShareResult(
+            success=False,
+            channel=channel,
+            recipient_e164=phone_e164,
+            error=(
+                "Twilio credentials are not configured (set TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN). "
+                "You can still download the PDF, copy the reminder text, or use 'Open in WhatsApp'."
+            ),
+        )
 
+    temp_url: Optional[str] = None
+    ttl_mins = 15
+    if needs_pdf_link:
+        pdf_store = store or DEFAULT_PDF_STORE
+        token = pdf_store.put(pdf_bytes)
+        temp_url = f"{base_url}/care-card/{token}"
+        ttl_mins = max(1, pdf_store.ttl_seconds // 60)
+
+    client = twilio_client if twilio_client is not None else Client(account_sid, auth_token)
     secrets_tuple = (account_sid, auth_token)
+
     try:
         if channel == "WhatsApp":
-            wa_from = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
-            if not wa_from:
-                raise ValueError("TWILIO_WHATSAPP_FROM must be configured (e.g., whatsapp:+14155238886).")
-            from_addr = wa_from if wa_from.startswith("whatsapp:") else f"whatsapp:{wa_from}"
+            from_addr = normalize_whatsapp_from(os.getenv("TWILIO_WHATSAPP_FROM", ""))
             to_addr = f"whatsapp:{phone_e164}"
-            msg = client.messages.create(
-                from_=from_addr,
-                to=to_addr,
-                body="Your hospital discharge care card PDF is attached.",
-                media_url=[temp_url],
+            wa_body = preview_share_message(
+                channel="WhatsApp",
+                link_placeholder=temp_url or "",
+                ttl_minutes=ttl_mins,
+                reminder_text=reminder_text,
+                attach_pdf=attach_pdf,
             )
+            create_kwargs: dict[str, Any] = {
+                "from_": from_addr,
+                "to": to_addr,
+                "body": wa_body,
+            }
+            if attach_pdf and temp_url:
+                create_kwargs["media_url"] = [temp_url]
+            try:
+                msg = client.messages.create(**create_kwargs)
+            except TwilioRestException as exc:
+                err_code = getattr(exc, "code", None)
+                err_text = str(exc).lower()
+                template_sid = os.getenv("TWILIO_WHATSAPP_TEMPLATE_SID", "").strip() or None
+                if err_code in (21654, 63016) and template_sid:
+                    # Fall back to approved WhatsApp Content Template when outside 24h session.
+                    tpl_kwargs: dict[str, Any] = {
+                        "from_": from_addr,
+                        "to": to_addr,
+                        "content_sid": template_sid,
+                        "content_variables": json.dumps(
+                            {
+                                "1": temp_url or "your discharge care card",
+                                "2": (reminder_text or "").strip() or "Please review your care card.",
+                            }
+                        ),
+                    }
+                    msg = client.messages.create(**tpl_kwargs)
+                elif (
+                    attach_pdf
+                    and temp_url
+                    and (
+                        "trial accounts have limited parameter access" in err_text
+                        or "invalid or disallowed parameters" in err_text
+                    )
+                ):
+                    # Trial accounts often disallow media_url; fall back to sending the secure link in body.
+                    fallback_body = preview_share_message(
+                        channel="SMS",
+                        link_placeholder=temp_url,
+                        ttl_minutes=ttl_mins,
+                        reminder_text=reminder_text,
+                        attach_pdf=True,
+                    )
+                    msg = client.messages.create(
+                        from_=from_addr,
+                        to=to_addr,
+                        body=fallback_body,
+                    )
+                else:
+                    raise
         else:
             sms_from = os.getenv("TWILIO_SMS_FROM", "").strip()
             if not sms_from:
                 raise ValueError("TWILIO_SMS_FROM must be configured.")
-            ttl_mins = max(1, pdf_store.ttl_seconds // 60)
+            sms_body = preview_share_message(
+                channel="SMS",
+                link_placeholder=temp_url or "",
+                ttl_minutes=ttl_mins,
+                reminder_text=reminder_text,
+                attach_pdf=True,
+            )
             msg = client.messages.create(
                 from_=sms_from,
                 to=phone_e164,
-                body=f"Your discharge care card PDF (expires in {ttl_mins} min): {temp_url}",
+                body=sms_body,
             )
 
         return ShareResult(
@@ -223,11 +415,13 @@ def share_care_card(
             temporary_url=temp_url,
         )
     except TwilioRestException as exc:
+        code = getattr(exc, "code", None)
+        safe_detail = redact_secrets(str(exc), extra_secrets=secrets_tuple)
         return ShareResult(
             success=False,
             channel=channel,
             recipient_e164=phone_e164,
-            error=redact_secrets(str(exc), extra_secrets=secrets_tuple),
+            error=format_twilio_error(code, safe_detail),
         )
     except Exception as exc:
         return ShareResult(
@@ -236,3 +430,33 @@ def share_care_card(
             recipient_e164=phone_e164,
             error=redact_secrets(str(exc), extra_secrets=secrets_tuple),
         )
+
+
+def fetch_share_delivery_status(
+    message_sid: str,
+    twilio_client: Optional[Any] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Fetch current Twilio delivery status and any formatted error for a sent message."""
+    load_dotenv()
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    secrets_tuple = (account_sid, auth_token)
+
+    if twilio_client is None:
+        if not account_sid or not auth_token:
+            return None, "Twilio credentials are not configured."
+        client = Client(account_sid, auth_token)
+    else:
+        client = twilio_client
+
+    try:
+        msg = client.messages(message_sid).fetch()
+        status = (getattr(msg, "status", None) or "").lower() or None
+        err_code = getattr(msg, "error_code", None)
+        err_msg = getattr(msg, "error_message", None)
+        if status in {"failed", "undelivered"} or err_code:
+            safe_msg = redact_secrets(str(err_msg or f"Twilio status: {status}"), extra_secrets=secrets_tuple)
+            return status, format_twilio_error(err_code, safe_msg)
+        return status, None
+    except Exception as exc:
+        return None, redact_secrets(str(exc), extra_secrets=secrets_tuple)
